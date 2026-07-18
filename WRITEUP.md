@@ -1,8 +1,8 @@
 # Writeup — RL for Tool-Augmented Math & Coding
 
-> **Status:** training run in progress. Sections marked *(pending)* are filled in
-> once the run and the post-training evaluation complete. Everything else is
-> measured, not projected.
+> **Status:** complete. Run `20260718_215900Z`, seed 0, 200 GRPO steps. Every
+> number here is measured; nothing is projected. Reproduce with
+> `bash scripts/03_train_grpo.sh && bash scripts/06_full_eval.sh`.
 
 ---
 
@@ -174,9 +174,10 @@ no-tool arm's 81%.
 **Important caveat on all of the above:** these numbers were measured against a
 sandbox that lacked `sympy` and `numpy` while the system prompt advertised them
 (§5). Every rollout that followed the prompt's own worked example died with
-`ModuleNotFoundError`. The tool-arm figures are therefore depressed by an unknown
-amount, and the baselines are being re-measured on the fixed sandbox before the
-final comparison.
+`ModuleNotFoundError`, so the tool-arm figures here are depressed by an unknown
+amount. They are retained because they are what the decisions at the time were
+based on; **§4 supersedes them** with both arms re-measured on the fixed sandbox
+at full test-set sizes.
 
 ---
 
