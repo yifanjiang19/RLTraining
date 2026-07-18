@@ -1,0 +1,44 @@
+# Main run configuration.
+#
+# Sized for 1x H200 (143 GB) with a colocated vLLM engine. The GPU split is the
+# constraint that matters: vllm_gpu_fraction is the slice reserved for rollout
+# weights + KV cache, and the trainer (bf16 weights + AdamW states + activations)
+# lives in what remains. 0.30 leaves ample headroom for a 1.5B policy.
+
+model: Qwen/Qwen2.5-1.5B-Instruct
+data: data/train.parquet
+output_dir: results/grpo
+seed: 0
+
+# --- rollout -----------------------------------------------------------------
+protocol: fenced            # set from the hour-4 preflight A/B, not by assumption
+max_tool_calls: 3
+max_completion_tokens: 2048
+max_tokens_per_turn: 1024
+tool_timeout_s: 5.0
+sandbox_uds: /run/rltool/exec.sock
+
+# --- GRPO --------------------------------------------------------------------
+num_generations: 8          # G: group size for the advantage baseline
+temperature: 1.0
+beta: 0.0                   # no KL penalty; entropy is monitored instead
+loss_type: dapo             # token-level normalization
+
+# --- optimisation ------------------------------------------------------------
+learning_rate: 1.0e-6
+per_device_train_batch_size: 8
+gradient_accumulation_steps: 4
+max_steps: 200
+warmup_steps: 5
+max_grad_norm: 1.0
+gradient_checkpointing: true
+max_prompt_length: 1024
+
+# --- memory ------------------------------------------------------------------
+vllm_gpu_fraction: 0.30
+
+# --- logging -----------------------------------------------------------------
+logging_steps: 1
+save_steps: 50
+save_total_limit: 2
+report_to: none
