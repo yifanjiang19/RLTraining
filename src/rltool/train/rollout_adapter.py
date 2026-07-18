@@ -131,10 +131,9 @@ def build_rollout_func(
             example = examples_by_prompt[text]
             ids = apply_chat_template_ids(
                 tokenizer,
-                [
-                    {"role": "system", "content": protocol.system_prompt(example.task_type)},
-                    {"role": "user", "content": example.prompt()},
-                ],
+                [{"role": "system", "content": protocol.system_prompt(example.task_type)}]
+                + protocol.few_shot_messages(example.task_type)
+                + [{"role": "user", "content": example.prompt()}],
             )
             # GRPO needs a group of G samples per prompt to form its advantage
             # baseline; expand here since we own generation.

@@ -132,10 +132,9 @@ class ToolRolloutEngine:
 
         return apply_chat_template_ids(
             self.tokenizer,
-            [
-                {"role": "system", "content": self.protocol.system_prompt(task_type)},
-                {"role": "user", "content": user_content},
-            ],
+            [{"role": "system", "content": self.protocol.system_prompt(task_type)}]
+            + self.protocol.few_shot_messages(task_type)
+            + [{"role": "user", "content": user_content}],
         )
 
     def generate(

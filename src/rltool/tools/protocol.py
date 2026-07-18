@@ -81,31 +81,47 @@ class ToolProtocol(abc.ABC):
     @abc.abstractmethod
     def stop_sequences(self) -> list[str]: ...
 
+    def few_shot_messages(self, task_type: str) -> list[dict]:
+        """Demonstration turns inserted between the system and user messages.
+
+        Measured necessity, not decoration. With rules-only prompting,
+        Qwen2.5-1.5B-Instruct called the tool in 6/100 GSM8K rollouts: it ignored
+        the instructions and fell into its trained verbose chain-of-thought,
+        frequently exhausting the token budget before emitting \\boxed{}. A worked
+        trajectory competes with that prior in a way prose rules do not.
+
+        The demonstration is a *single assistant turn* containing the call, the
+        result and the answer, because that is exactly how the rollout loop
+        assembles the sequence -- tool output is appended inline to the ongoing
+        completion, not delivered as a separate turn. A few-shot in any other
+        shape would teach a format the loop never produces.
+        """
+        return []
+
     def extract_answer(self, text: str, task_type: str) -> str | None:
         if task_type == "math":
             return extract_boxed(text)
         return extract_code_block(text)
 
 
-_MATH_RULES = """You are solving a math problem. You may run Python to compute.
+_MATH_RULES = """You solve math problems by writing Python. Do not reason at length in \
+prose -- write code, read the result, answer.
 
-Rules:
-- Use the tool for any non-trivial arithmetic, algebra, or enumeration. Do not do
-  long calculations in your head.
-- `sympy`, `math`, `itertools`, and `fractions` are available. There is no network.
-- You must `print(...)` anything you want to see; expression values are not shown.
-- When you have the answer, state it as \\boxed{{ANSWER}} and stop.
-- You may call the tool at most {max_calls} times."""
+- Compute with the tool rather than in your head. `sympy`, `math`, `fractions` are
+  available. There is no network.
+- `print(...)` anything you want to see.
+- ALWAYS end your reply with \\boxed{{ANSWER}}, even if you have already stated the
+  answer in words. An answer not inside \\boxed{{}} does not count.
+- At most {max_calls} tool calls."""
 
-_CODE_RULES = """You are solving a programming problem. You may run Python to test your work.
+_CODE_RULES = """You solve programming problems by writing and testing Python. Do not \
+reason at length in prose -- write code, test it, answer.
 
-Rules:
-- Write the function with EXACTLY the signature given in the problem.
-- Use the tool to try your implementation on your own examples before answering.
-- There is no network and no access to the grading tests.
-- When you are done, give the final function inside <solution></solution> tags.
-  Include the complete function definition and any imports it needs.
-- You may call the tool at most {max_calls} times."""
+- Use EXACTLY the signature given in the problem.
+- Test your implementation with the tool before answering. There is no network and
+  no access to the grading tests.
+- Finish with the complete function inside <solution></solution> tags.
+- At most {max_calls} tool calls."""
 
 
 class FencedProtocol(ToolProtocol):
@@ -138,6 +154,75 @@ x + 1
 
 Continue reasoning after the result arrives."""
         )
+
+    def few_shot_messages(self, task_type: str) -> list[dict]:
+        if task_type == "math":
+            return [
+                {
+                    "role": "user",
+                    "content": "A shop sells pens for $3 each. I buy 17 pens and "
+                    "pay with a $60 note. How much change do I get?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "<python>\n"
+                    "total = 17 * 3\n"
+                    "change = 60 - total\n"
+                    "print(total, change)\n"
+                    "</python>\n"
+                    "<result>\n"
+                    "51 9\n"
+                    "</result>\n"
+                    "The pens cost $51, so the change is \\boxed{9}.",
+                },
+                # Second exemplar, added after measurement: with one shot the model
+                # reliably called the tool but then answered in prose -- e.g.
+                # "the total is 3.0, which is 3 bolts" with no \boxed{}, scoring
+                # zero on a correct solution. This one exists specifically to show
+                # a float result being cleaned up and boxed anyway.
+                {
+                    "role": "user",
+                    "content": "A recipe uses 5 cups of flour for 2 loaves. "
+                    "How many cups are needed for 6 loaves?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "<python>\n"
+                    "per_loaf = 5 / 2\n"
+                    "print(per_loaf * 6)\n"
+                    "</python>\n"
+                    "<result>\n"
+                    "15.0\n"
+                    "</result>\n"
+                    "That is 15 cups, so the answer is \\boxed{15}.",
+                },
+            ]
+        return [
+            {
+                "role": "user",
+                "content": "Return the second largest distinct value in a list.\n\n"
+                "Implement exactly this function:\n\n"
+                "```python\ndef second_largest(nums):\n```",
+            },
+            {
+                "role": "assistant",
+                "content": "<python>\n"
+                "def second_largest(nums):\n"
+                "    u = sorted(set(nums), reverse=True)\n"
+                "    return u[1] if len(u) > 1 else None\n"
+                "print(second_largest([4, 1, 4, 9, 9]), second_largest([2]))\n"
+                "</python>\n"
+                "<result>\n"
+                "4 None\n"
+                "</result>\n"
+                "Correct on both cases.\n"
+                "<solution>\n"
+                "def second_largest(nums):\n"
+                "    u = sorted(set(nums), reverse=True)\n"
+                "    return u[1] if len(u) > 1 else None\n"
+                "</solution>",
+            },
+        ]
 
     def parse_tool_call(self, text: str) -> str | None:
         # Tolerate a missing closing tag: generation may have been cut at the stop

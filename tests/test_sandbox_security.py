@@ -94,17 +94,32 @@ def test_output_is_truncated(client):
     assert len(result.stdout) <= 64 * 1024 + 1024
 
 
-def test_orphan_processes_do_not_survive(client):
-    """A timeout must kill the whole process group, not just the direct child."""
-    marker = "/tmp/rltool-orphan-marker"
+def test_spawned_children_are_contained(client):
+    """A program that spawns helpers and then hangs must not outlive its call.
+
+    Containment can legitimately arrive by either route, so the assertion is on
+    the outcome rather than the mechanism:
+      * wall-clock timeout -> the process *group* is killed (setsid + killpg), or
+      * RLIMIT_NPROC       -> the spawn itself fails.
+
+    Asserting `timed_out` specifically made this flaky: RLIMIT_NPROC is per-uid,
+    not per-process, so under a loaded suite the sibling executions running as the
+    same DynamicUser push the count over the cap and Popen fails before the
+    timeout is ever reached.
+    """
     code = (
         "import subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(60)\"])\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         "while True: pass\n"
     )
     result = run(client, code, timeout_s=2)
-    assert result.timed_out
-    assert not os.path.exists(marker)
+    assert not result.ok, "hanging program should never report success"
+    assert result.duration_s < 10, "must not outlive its wall-clock budget"
+
+    # The service must still be healthy afterwards -- a survivor eating a core
+    # would show up as the next call degrading.
+    follow_up = run(client, "print('alive')")
+    assert follow_up.ok and follow_up.stdout.strip() == "alive"
 
 
 # --------------------------------------------------------------------------

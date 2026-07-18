@@ -97,12 +97,15 @@ class EvalHarness:
             if use_tool
             else no_tool_system_prompt(example.task_type)
         )
+        # Few-shot demonstrations only in the tool arm: the no-tool arm has nothing
+        # to demonstrate, and adding unrelated exemplars there would confound the
+        # tool/no-tool comparison with a shots effect.
+        shots = self.protocol.few_shot_messages(example.task_type) if use_tool else []
         return apply_chat_template_ids(
             self.tokenizer,
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": example.prompt()},
-            ],
+            [{"role": "system", "content": system}]
+            + shots
+            + [{"role": "user", "content": example.prompt()}],
         )
 
     def rollout(
