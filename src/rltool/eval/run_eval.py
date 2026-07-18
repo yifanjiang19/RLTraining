@@ -60,6 +60,9 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--gpu-fraction", type=float, default=0.85)
     parser.add_argument("--sandbox-uds", default="/run/rltool/exec.sock")
+    parser.add_argument("--no-few-shot", action="store_true",
+                        help="rules-only ablation: system prompt without the "
+                             "demonstration turns")
     args = parser.parse_args()
 
     from transformers import AutoTokenizer
@@ -71,7 +74,8 @@ def main() -> None:
     harness = EvalHarness(
         llm=llm,
         tokenizer=tokenizer,
-        protocol=get_protocol(args.protocol, args.max_tool_calls),
+        protocol=get_protocol(args.protocol, args.max_tool_calls,
+                              few_shot=not args.no_few_shot),
         sandbox=SandboxClient(uds=args.sandbox_uds),
         max_tool_calls=args.max_tool_calls,
         max_completion_tokens=args.max_completion_tokens,
@@ -81,6 +85,7 @@ def main() -> None:
     results: dict = {
         "model": args.model,
         "protocol": args.protocol,
+        "few_shot": not args.no_few_shot,
         "seed": args.seed,
         "temperature": args.temperature,
         "max_tool_calls": args.max_tool_calls,

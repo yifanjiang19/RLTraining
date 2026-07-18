@@ -4,7 +4,10 @@ Train `Qwen2.5-1.5B-Instruct` with GRPO to solve math and coding problems by
 calling a sandboxed Python interpreter, rewarded on verifiable outcomes
 (symbolic/numeric match for math, hidden unit tests for code).
 
-Design rationale for every choice lives in [`PLAN.md`](PLAN.md).
+Design rationale for every choice lives in [`PLAN.md`](PLAN.md); the exact prompt
+text for each experimental setting is in [`PROMPTS.md`](PROMPTS.md); results and
+analysis in [`WRITEUP.md`](WRITEUP.md); engineering lessons in
+[`LEARNING.md`](LEARNING.md).
 
 ---
 

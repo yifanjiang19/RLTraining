@@ -129,8 +129,12 @@ class FencedProtocol(ToolProtocol):
 
     name = "fenced"
 
-    def __init__(self, max_calls: int = 3) -> None:
+    def __init__(self, max_calls: int = 3, few_shot: bool = True) -> None:
         self.max_calls = max_calls
+        # few_shot=False reproduces the rules-only ablation: same system prompt,
+        # no demonstration turns. Kept as a switch rather than a deleted branch so
+        # the ablation can be re-measured on the current sandbox at any time.
+        self.few_shot = few_shot
 
     def system_prompt(self, task_type: str) -> str:
         rules = (_MATH_RULES if task_type == "math" else _CODE_RULES)
@@ -156,6 +160,8 @@ Continue reasoning after the result arrives."""
         )
 
     def few_shot_messages(self, task_type: str) -> list[dict]:
+        if not self.few_shot:
+            return []
         if task_type == "math":
             return [
                 {
@@ -331,7 +337,10 @@ PROTOCOLS: dict[str, type[ToolProtocol]] = {
 }
 
 
-def get_protocol(name: str, max_calls: int = 3) -> ToolProtocol:
+def get_protocol(name: str, max_calls: int = 3, few_shot: bool = True) -> ToolProtocol:
     if name not in PROTOCOLS:
         raise ValueError(f"unknown protocol {name!r}; choose from {sorted(PROTOCOLS)}")
-    return PROTOCOLS[name](max_calls=max_calls)
+    try:
+        return PROTOCOLS[name](max_calls=max_calls, few_shot=few_shot)
+    except TypeError:
+        return PROTOCOLS[name](max_calls=max_calls)
