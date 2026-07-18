@@ -9,11 +9,11 @@ the snippet at the end if the prompts change.
 
 ## Summary
 
-| # | Setting | System prompt | Demo turns | Tool available | GSM8K | tool calls/rollout |
+| # | Setting | System prompt | Demo turns | Tool available | GSM8K strict / lenient | tool calls/rollout |
 |---|---|---|---|---|---|---|
-| 1 | no tool | `no_tool_system_prompt()` | 0 | no | 59.7% | 0.00 |
-| 2 | rules only | `FencedProtocol.system_prompt()` | 0 | yes | 33.7% | 0.05 |
-| 3 | few-shot | `FencedProtocol.system_prompt()` | 4 (math) / 2 (code) | yes | 25.6% | 0.99 |
+| 1 | no tool | `no_tool_system_prompt()` | 0 | no | 59.7% / **72.0%** | 0.00 |
+| 2 | rules only | `FencedProtocol.system_prompt()` | 0 | yes | 33.7% / **58.0%** | 0.05 |
+| 3 | few-shot | `FencedProtocol.system_prompt()` | 4 (math) / 2 (code) | yes | 25.6% / **56.3%** | 0.99 |
 
 All three share the same decoding path, same seed, same sandbox, same answer
 extractor. **Only the messages before the user's question differ.**
@@ -251,6 +251,86 @@ result being cleaned up and boxed anyway.
     </solution>
 }
 ```
+
+---
+
+---
+
+## Measured results — strict vs lenient grading
+
+Base model (`Qwen2.5-1.5B-Instruct`), held-out test sets at full size
+(GSM8K 1319, MATH-500 500, HumanEval 164, MBPP 500), temperature 0, seed 0,
+fixed sandbox. **Strict** requires `\boxed{}` / `<solution>`; **lenient** falls
+back to the last computed number (math) or the last executed `<python>` block
+defining a function (code).
+
+| setting | metric | GSM8K | MATH-500 | HumanEval | MBPP |
+| --- | --- | --- | --- | --- | --- |
+| **no tool** | strict | 59.7 | 49.0 | 56.7 | 38.0 |
+|  | lenient | **72.0** | **54.2** | **55.5** | **38.6** |
+|  | gap | +12.4 | +5.2 | -1.2 | +0.6 |
+| **rules only** | strict | 33.7 | 39.4 | 36.0 | 38.0 |
+|  | lenient | **58.0** | **43.6** | **34.8** | **38.0** |
+|  | gap | +24.3 | +4.2 | -1.2 | +0.0 |
+| **few-shot** | strict | 25.6 | 32.0 | 36.6 | 37.2 |
+|  | lenient | **56.3** | **39.2** | **42.1** | **38.6** |
+|  | gap | +30.7 | +7.2 | +5.5 | +1.4 |
+
+Strict answer rate — the fraction producing any parseable answer, which is what
+the gap above is made of:
+
+| setting | GSM8K | MATH-500 | HumanEval | MBPP |
+| --- | --- | --- | --- | --- |
+| no tool | 82.1% | 83.8% | 100.0% | 99.2% |
+| rules only | 56.0% | 74.0% | 87.8% | 99.2% |
+| few-shot | 44.5% | 67.8% | 79.3% | 97.4% |
+
+### Reading this
+
+**Most of the spread between settings is formatting, not capability.** Under
+strict grading GSM8K spans 25.6–59.7 across the three settings, a 34-point range.
+Under lenient grading it spans 56.3–72.0, a 16-point range. More than half of the
+apparent difference between prompt settings was the model failing to wrap an
+answer it had already computed.
+
+**The ordering survives.** No-tool still leads on every benchmark under lenient
+grading, so the tool does cost this model something real — roughly 16 points on
+GSM8K, not the 34 that strict grading implied.
+
+**MBPP barely moves** (+0.0 to +1.4). Its strict answer rate was already 97–99%,
+so there was no formatting deficit to recover; its low scores are genuine
+capability limits.
+
+**Why the few-shot setting has the largest gap** (+30.7 on GSM8K): reading the
+rollouts shows the model reproducing the demonstration's narration and stopping
+one step early. On code it emits `<python>`, runs it, writes
+"Correct on both cases." — a phrase lifted verbatim from the demo — and stops
+without `<solution>`. On math it computes the number and states it in prose
+without `\boxed{}`. The demonstration taught the prefix but not the terminator.
+
+### Which to use as the RL baseline
+
+**Lenient.** A baseline should measure what the model can solve, not how well it
+guesses an output convention it was never going to follow zero-shot. A strict
+baseline understates capability and inflates every downstream training delta:
+measured strictly the RL gain on GSM8K is +42.7, measured leniently it is +11.9,
+and the difference is the policy learning the output contract.
+
+Both are reported rather than one replacing the other. Strict is a lower bound;
+lenient is an upper bound (last-number matching occasionally credits a wrong
+answer, and the code fallback grades a block the model never committed to as its
+solution). The truth is bracketed between them, and the gap is itself the
+format-compliance measurement.
+
+### Caveat: run-to-run variance
+
+The strict and lenient numbers come from separate vLLM processes. Even at
+temperature 0 with the same seed, **50 of 164 HumanEval generations differed in
+length between runs** — batched kernel reductions are not bitwise deterministic.
+This is why two of the HumanEval gaps are slightly negative, which is impossible
+under lenient grading alone (it can only add extractions). Treat differences
+under about ±2 points on HumanEval as noise; the computed minimum detectable
+effect there is ±10.8 points.
 
 ---
 

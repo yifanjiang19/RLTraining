@@ -18,7 +18,11 @@ from rltool.rewards.math_reward import grade_math
 from rltool.sandbox.client import SandboxClient
 from rltool.tools.chat import apply_chat_template_ids
 from rltool.tools.loop import Rollout, ToolRolloutEngine, VLLMBackend
-from rltool.tools.protocol import ToolProtocol, no_tool_system_prompt
+from rltool.tools.protocol import (
+    ToolProtocol,
+    answer_reminder,
+    no_tool_system_prompt,
+)
 
 
 @dataclasses.dataclass
@@ -76,7 +80,11 @@ class EvalHarness:
         max_tool_calls: int = 3,
         max_completion_tokens: int = 2048,
         tool_timeout_s: float = 5.0,
+        lenient: bool = False,
+        reminder: bool = False,
     ) -> None:
+        self.lenient = lenient
+        self.reminder = reminder
         self.tokenizer = tokenizer
         self.protocol = protocol
         self.sandbox = sandbox
@@ -105,7 +113,8 @@ class EvalHarness:
             self.tokenizer,
             [{"role": "system", "content": system}]
             + shots
-            + [{"role": "user", "content": example.prompt()}],
+            + [{"role": "user", "content": example.prompt()
+                + (answer_reminder(example.task_type) if self.reminder else "")}],
         )
 
     def rollout(
@@ -130,6 +139,61 @@ class EvalHarness:
             )
         return engine.generate(prompts, temperature=temperature, seed=seed)
 
+    @staticmethod
+    def _lenient_code_answer(text: str) -> str | None:
+        """DIAGNOSTIC ONLY: the last <python> block, when no <solution> was given.
+
+        Parallel to the math fallback. A rollout that writes a working function
+        inside <python>, runs it, sees it pass, and then stops without repeating
+        it in <solution> has demonstrably solved the problem -- the strict scorer
+        records zero because of a missing wrapper, not a missing solution. Taking
+        the executed code is the code analogue of taking the last computed number.
+        """
+        import re
+
+        blocks = re.findall(r"<python>\s*\n?(.*?)(?:</python>|$)", text, re.DOTALL)
+        for block in reversed(blocks):
+            if "def " in block:
+                return block.strip()
+        return None
+
+    @staticmethod
+    def _lenient_code_answer(text: str) -> str | None:
+        """DIAGNOSTIC ONLY: the last <python> block defining a function.
+
+        Justified by reading the failures rather than assuming them. The dominant
+        pattern is the model writing the function inside <python>, running it,
+        narrating "Correct on both cases." -- a phrase lifted verbatim from the
+        few-shot demo -- and stopping, without ever emitting <solution>. It
+        reproduces the demonstration's narration but truncates before its final
+        step, exactly as the math arm reproduces the tool call but omits \boxed{}.
+
+        The executed block is therefore what the model treats as its answer, which
+        makes it the code analogue of taking the last computed number.
+        """
+        import re
+
+        blocks = re.findall(r"<python>\s*\n?(.*?)(?:</python>|$)", text, re.DOTALL)
+        for block in reversed(blocks):
+            if "def " in block:
+                return block.strip()
+        return None
+
+    @staticmethod
+    def _lenient_math_answer(text: str) -> str | None:
+        """DIAGNOSTIC ONLY: last number in the text, when \boxed{} is absent.
+
+        Never used for the training reward -- a lenient extractor would let the
+        policy earn reward without learning the output contract, and RL exploits
+        exactly that kind of slack. It exists to separate two questions the strict
+        number conflates: "did the model solve it?" from "did the model format the
+        answer as asked?". Reported alongside the strict score, never instead.
+        """
+        import re
+
+        matches = re.findall(r"-?\d[\d,]*\.?\d*", text.replace("$", " "))
+        return matches[-1].replace(",", "") if matches else None
+
     def grade(
         self, examples: list[Example], rollouts: list[Rollout]
     ) -> list[EvalRecord]:
@@ -138,6 +202,12 @@ class EvalHarness:
 
         for i, (example, rollout) in enumerate(zip(examples, rollouts)):
             extracted = self.protocol.extract_answer(rollout.text, example.task_type)
+            if extracted is None and self.lenient:
+                extracted = (
+                    self._lenient_math_answer(rollout.text)
+                    if example.task_type == "math"
+                    else self._lenient_code_answer(rollout.text)
+                )
             record = EvalRecord(
                 task_id=example.task_id,
                 source=example.source,

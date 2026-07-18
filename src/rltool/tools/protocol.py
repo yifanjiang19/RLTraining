@@ -307,6 +307,24 @@ You will then receive:
         return ["</tool_call>"]
 
 
+def answer_reminder(task_type: str) -> str:
+    """Short format reminder appended to the *user* turn.
+
+    The system prompt already states the requirement emphatically, and the base
+    model still complied only 44.5% of the time -- instruction-following decays
+    with distance in a 1.5B model, and the tool prompt's "do not reason at length"
+    pushes toward terse replies that skip the wrapper. This puts the requirement
+    immediately before generation instead, which is the strongest remaining lever
+    short of constrained decoding.
+
+    Off by default: enabling it changes the prompt the policy was trained under,
+    so it must be measured as an ablation rather than switched on silently.
+    """
+    if task_type == "math":
+        return "\n\nEnd your reply with the final answer inside \\boxed{}."
+    return "\n\nEnd your reply with the complete function inside <solution></solution>."
+
+
 def no_tool_system_prompt(task_type: str) -> str:
     """Prompt for the no-tool arm of the 2x2 evaluation.
 

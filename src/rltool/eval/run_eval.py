@@ -60,6 +60,13 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--gpu-fraction", type=float, default=0.85)
     parser.add_argument("--sandbox-uds", default="/run/rltool/exec.sock")
+    parser.add_argument("--answer-reminder", action="store_true",
+                        help="append a format reminder to the user turn "
+                             "(ablation; changes the trained prompt)")
+    parser.add_argument("--lenient", action="store_true",
+                        help="DIAGNOSTIC: for math, fall back to the last number "
+                             "when \\boxed{} is missing. Separates solving from "
+                             "formatting; never used for the training reward.")
     parser.add_argument("--no-few-shot", action="store_true",
                         help="rules-only ablation: system prompt without the "
                              "demonstration turns")
@@ -79,6 +86,8 @@ def main() -> None:
         sandbox=SandboxClient(uds=args.sandbox_uds),
         max_tool_calls=args.max_tool_calls,
         max_completion_tokens=args.max_completion_tokens,
+        lenient=args.lenient,
+        reminder=args.answer_reminder,
     )
 
     arms = [True, False] if args.arms == "both" else [args.arms == "tool"]
