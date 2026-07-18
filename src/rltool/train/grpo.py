@@ -169,7 +169,10 @@ def main() -> None:
         gradient_checkpointing=bool(config.get("gradient_checkpointing", True)),
         # --- generation ---
         max_completion_length=int(config.get("max_completion_tokens", 2048)),
-        max_prompt_length=int(config.get("max_prompt_length", 1024)),
+        # TRL 1.8 has no `max_prompt_length`; prompt budget is expressed through
+        # the engine's context window instead. Verified against
+        # dataclasses.fields(GRPOConfig) rather than the docs.
+        vllm_max_model_length=int(config.get("max_model_len", 4096)),
         use_vllm=True,
         vllm_mode="colocate",
         vllm_gpu_memory_utilization=float(config.get("vllm_gpu_fraction", 0.30)),

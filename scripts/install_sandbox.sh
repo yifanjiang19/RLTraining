@@ -27,6 +27,11 @@ if [[ ! -x "${PREFIX}/venv/bin/python" ]]; then
 fi
 sudo "${PREFIX}/venv/bin/pip" -q install --upgrade pip
 sudo "${PREFIX}/venv/bin/pip" -q install fastapi "uvicorn[standard]" pydantic
+# sympy and numpy are part of the tool contract, not extras: the math system
+# prompt tells the model they are available and the worked example imports sympy.
+# Without them every rollout that follows the prompt's own instructions dies with
+# ModuleNotFoundError and is scored as a failure.
+sudo "${PREFIX}/venv/bin/pip" -q install sympy numpy
 
 echo "==> staging sandbox package (sandbox subpackage only)"
 sudo rm -rf "${PREFIX}/rltool"

@@ -235,3 +235,67 @@ def test_token_budget_is_respected():
     rollouts = engine.generate([[1, 2, 3]])
     assert len(rollouts[0].completion_ids) <= 500
     assert rollouts[0].finish_reason == "length"
+
+
+# --------------------------------------------------------------------------
+# Sampling logprobs. These must survive the multi-turn loop: a trainer applying
+# an importance-sampling correction between the rollout engine and the training
+# backend uses them, and if they are wrong the correction silently scales the
+# gradient. The failure is invisible in the loss curve -- it shows up only as an
+# importance_sampling_ratio far from 1.0.
+# --------------------------------------------------------------------------
+
+
+class ScriptedBackendWithLogprobs(ScriptedBackend):
+    """Emits a distinctive logprob per token so propagation is checkable."""
+
+    def generate(self, prompt_token_ids, stop, max_tokens, temperature, seed=None):
+        outputs = super().generate(prompt_token_ids, stop, max_tokens, temperature, seed)
+        for out in outputs:
+            out.logprobs = [-0.5] * len(out.token_ids)
+        return outputs
+
+
+def build_engine_with_logprobs(turns, sandbox_outputs, max_tool_calls=3):
+    engine = build_engine(turns, sandbox_outputs, max_tool_calls)
+    engine.backend = ScriptedBackendWithLogprobs(turns)
+    return engine
+
+
+def test_logprobs_are_propagated_from_backend():
+    engine = build_engine_with_logprobs(
+        turns=[["<python>\nprint(1)\n</python>"], ["done \\boxed{1}"]],
+        sandbox_outputs=[SANDBOX_MARKER],
+    )
+    rollout = engine.generate([[1, 2, 3]])[0]
+    assert rollout.completion_logprobs, "logprobs were dropped entirely"
+    assert any(v == -0.5 for v in rollout.completion_logprobs), (
+        "backend logprobs never reached the Rollout -- all-zero means "
+        "'probability 1.0 for every token', which corrupts the correction"
+    )
+
+
+def test_logprobs_align_with_completion_ids():
+    engine = build_engine_with_logprobs(
+        turns=[["<python>\nprint(1)\n</python>"], ["done \\boxed{1}"]],
+        sandbox_outputs=[SANDBOX_MARKER],
+    )
+    rollout = engine.generate([[1, 2, 3]])[0]
+    assert len(rollout.completion_logprobs) == len(rollout.completion_ids)
+
+
+def test_generated_tokens_carry_real_logprobs_tool_tokens_do_not():
+    engine = build_engine_with_logprobs(
+        turns=[["<python>\nprint(1)\n</python>"], ["done \\boxed{1}"]],
+        sandbox_outputs=[SANDBOX_MARKER],
+    )
+    rollout = engine.generate([[1, 2, 3]])[0]
+    generated = [lp for lp, m in zip(rollout.completion_logprobs, rollout.completion_mask) if m == 1]
+    tool = [lp for lp, m in zip(rollout.completion_logprobs, rollout.completion_mask) if m == 0]
+    assert all(lp == -0.5 for lp in generated)
+    assert all(lp == 0.0 for lp in tool), "tool tokens have no sampling logprob"
+
+
+def test_rollout_rejects_misaligned_logprobs():
+    with pytest.raises(ValueError, match="logprob length"):
+        Rollout([1], [1, 2], [1, 1], "", 0, "stop", completion_logprobs=[0.1])

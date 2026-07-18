@@ -85,14 +85,16 @@ class TRLVLLMBackend:
                 for position, token_id in zip(completion.logprobs, completion.token_ids):
                     entry = position.get(token_id) if position else None
                     token_logprobs.append(float(entry.logprob) if entry else 0.0)
+            if len(token_logprobs) != len(completion.token_ids):
+                token_logprobs = [0.0] * len(completion.token_ids)
             results.append(
                 GenOutput(
                     token_ids=list(completion.token_ids),
                     text=completion.text,
                     finish_reason=completion.finish_reason or "stop",
+                    logprobs=token_logprobs,
                 )
             )
-            results[-1].logprobs = token_logprobs  # type: ignore[attr-defined]
         return results
 
 
@@ -123,37 +125,52 @@ def build_rollout_func(
             tool_timeout_s=tool_timeout_s,
         )
 
-        num_generations = trainer.args.num_generations
+        # Do NOT expand by num_generations here. GRPOTrainer's train sampler
+        # already repeats every prompt G times before the batch reaches this
+        # function, so `prompts` arrives pre-expanded and we owe exactly one
+        # rollout per entry. Expanding again returns G x too many rows, and the
+        # symptom is not a shape error -- it is
+        #   torch.AcceleratorError: CUDA error: device-side assert triggered
+        # raised much later inside shuffle_sequence_dict's `v[permutation]`,
+        # because the permutation indexes past the end of the tensor.
         prompt_ids: list[list[int]] = []
         keys: list[str] = []
         for prompt in prompts:
             text = _prompt_text(prompt)
             example = examples_by_prompt[text]
-            ids = apply_chat_template_ids(
-                tokenizer,
-                [{"role": "system", "content": protocol.system_prompt(example.task_type)}]
-                + protocol.few_shot_messages(example.task_type)
-                + [{"role": "user", "content": example.prompt()}],
+            prompt_ids.append(
+                apply_chat_template_ids(
+                    tokenizer,
+                    [{"role": "system", "content": protocol.system_prompt(example.task_type)}]
+                    + protocol.few_shot_messages(example.task_type)
+                    + [{"role": "user", "content": example.prompt()}],
+                )
             )
-            # GRPO needs a group of G samples per prompt to form its advantage
-            # baseline; expand here since we own generation.
-            for _ in range(num_generations):
-                prompt_ids.append(list(ids))
-                keys.append(text)
+            keys.append(text)
 
         rollouts = engine.generate(prompt_ids, temperature=trainer.args.temperature)
 
-        logprobs = [
-            getattr(r, "logprobs", None) or [0.0] * len(r.completion_ids) for r in rollouts
-        ]
-        # Pad/trim: tool-result tokens carry no sampled logprob. They are masked
-        # out of the loss by env_mask, so the placeholder value is never used.
+        # Fail loudly and locally if this invariant ever breaks again, rather than
+        # letting it resurface as an async CUDA assert with a useless stack.
+        if len(rollouts) != len(prompts):
+            raise RuntimeError(
+                f"rollout_func must return one rollout per prompt: got "
+                f"{len(rollouts)} for {len(prompts)} prompts"
+            )
+
+        # Read from the Rollout, which now carries per-token sampling logprobs
+        # propagated through every turn. The previous version read `.logprobs`
+        # off the Rollout with getattr while it was only ever set on GenOutput,
+        # so every value silently fell back to 0.0 -- i.e. "probability 1.0 for
+        # every token". TRL's importance-sampling correction then ran on ratios
+        # of ~1e-4 instead of ~1.0, quietly scaling the gradient by garbage.
+        logprobs = [list(r.completion_logprobs) for r in rollouts]
         for i, rollout in enumerate(rollouts):
             need = len(rollout.completion_ids)
             values = logprobs[i]
-            if len(values) < need:
-                values = values + [0.0] * (need - len(values))
-            logprobs[i] = values[:need]
+            if len(values) != need:
+                values = (values + [0.0] * need)[:need]
+            logprobs[i] = values
 
         return {
             "prompt_ids": [r.prompt_ids for r in rollouts],

@@ -297,6 +297,38 @@ in a nested `try` in the `check` branch.
 Re-raise them explicitly, or better, keep exit-like calls outside the `try` — that
 version doesn't recur when someone adds a branch.
 
+### `NaN` is truthy, and parquet turns `None` into `NaN`
+
+`Example.from_dict` guarded its JSON decode with `if data.get("test_payload"):`.
+Round-tripping through parquet converts missing values to `NaN`, and `bool(nan)`
+is `True`, so the guard passed and `json.loads` received a float:
+
+```
+TypeError: the JSON object must be str, bytes or bytearray, not float
+```
+
+The instructive part is *where* it surfaced. The eval tables are single-domain —
+every row is math, or every row is code — so no column is ever partly missing and
+none of them hit it. Only the combined training table has math rows (no
+`test_payload`) beside code rows (a payload), which is what creates the NaN. The
+bug was therefore invisible to every eval run and every unit test, and waited for
+the first training step.
+
+- `src/rltool/data/schema.py:70` — `_clean()`, NaN→None for every field, plus a
+  type check rather than a truthiness check on the payload
+- `tests/test_schema.py` — includes `test_nan_is_truthy_sanity_check` to document
+  why the original guard was insufficient
+
+**Lesson:** never test a possibly-missing value for presence with truthiness when
+it may have passed through pandas — `NaN`, `0`, and `""` all misbehave there for
+different reasons. Check the type you actually want.
+
+**Meta-lesson, the more useful one:** the smoke run existed precisely to catch
+this, and it did, in 30 seconds instead of at hour 3 of a 200-step run. Data that
+is homogeneous in every test fixture but heterogeneous in production is a standing
+blind spot; when a schema serves two domains, test the *mixed* table, not one of
+each.
+
 ### transformers 5.x changed `apply_chat_template`'s return type
 
 `apply_chat_template(..., tokenize=True)` now returns a `BatchEncoding`, not
@@ -314,6 +346,71 @@ have drifted apart.
 ---
 
 ## Method
+
+### Test that the tool *works*, not only that it fails safely
+
+The sandbox had 17 security tests, all passing: fork bombs contained, network
+blocked, `/home` hidden, filesystem read-only, credentials absent. What none of
+them checked was whether legitimate code could actually run.
+
+The math system prompt says "`sympy`, `math`, `fractions` are available" and the
+worked example in the prompt literally begins `import sympy`. The sandbox venv
+contained fastapi, uvicorn, pydantic — and neither sympy nor numpy. **Every
+rollout that followed the prompt's own instructions died with
+`ModuleNotFoundError` and was scored as a failure.**
+
+This was live during every preflight measurement, so all the tool-arm numbers
+(GSM8K 39% / 13% / 19%) were depressed by it, and the headline finding "tool
+augmentation is a net negative" is partly an artifact of a broken tool rather than
+a property of the model. It was caught only because TRL logs sample completions
+during training and the error column was solid `ModuleNotFoundError`.
+
+- `scripts/install_sandbox.sh:34` — sympy/numpy installed as part of the tool
+  contract, with a comment saying why they are not optional extras
+
+**Lesson:** a security suite proves the sandbox is *safe*, never that it is
+*useful*. Whatever capability the prompt advertises is a contract; write a test
+that exercises it. And the general form: when a system prompt makes a factual
+claim about the environment ("X is available", "you have N attempts"), that claim
+is executable and should be asserted somewhere.
+
+### Async CUDA errors surface at the next sync point, not at the fault
+
+Returning `G x` too many rows from `rollout_func` — because TRL's train sampler
+already repeats each prompt `num_generations` times before the batch arrives —
+did not produce a shape error. It produced:
+
+```
+torch.AcceleratorError: CUDA error: device-side assert triggered
+  in trl/trainer/utils.py:839  shuffle_sequence_dict → v[permutation]
+```
+
+several layers away, inside TRL, with a stack pointing at library internals. The
+index went out of bounds on the GPU; the error only became visible at the next
+synchronising op.
+
+- `src/rltool/train/rollout_adapter.py:126` — the corrected contract, plus an
+  explicit length check that raises a readable Python error so this can never
+  again present as a device-side assert
+
+**Lesson:** validate shape contracts in Python *before* tensors reach CUDA. A
+cheap `if len(a) != len(b): raise` converts a 20-minute async-assert hunt into an
+immediate, local error message. And when reading a device-side assert, distrust
+the stack — rerun under `CUDA_LAUNCH_BLOCKING=1` or find the invariant by
+reasoning, but do not assume the reported frame is the faulting one.
+
+### Do not trust a monitor tailing a file that gets overwritten
+
+After fixing the double-expansion I saw another `device-side assert` notification
+and concluded the fix had failed — so I launched a `CUDA_LAUNCH_BLOCKING`
+diagnostic run. The fix had in fact worked. The event came from a *stale monitor*
+still tailing `train_smoke.log`, replaying content from before the new run
+truncated it. The diagnostic run was wasted.
+
+**Lesson:** `tail -f` on a log that each run overwrites will replay old content as
+if it were new. Stop old monitors before relaunching, or write each run to a
+distinct file. When a notification contradicts a fix you believe in, check the
+timestamp before acting on it.
 
 ### Write adversarial tests for the reward function, not just the happy path
 

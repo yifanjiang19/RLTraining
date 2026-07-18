@@ -38,11 +38,24 @@ class Rollout:
     num_tool_calls: int
     finish_reason: str
     tool_errors: int = 0
+    # Sampling logprob per completion token, as reported by the generation
+    # backend. Required by trainers that apply an importance-sampling correction
+    # between the rollout engine and the training backend: if these are wrong the
+    # correction silently scales the gradient by a garbage ratio, which shows up
+    # only as an importance_sampling_ratio far from 1.0.
+    completion_logprobs: list[float] = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_mask):
             raise ValueError(
                 f"mask length {len(self.completion_mask)} != "
+                f"completion length {len(self.completion_ids)}"
+            )
+        if self.completion_logprobs and len(self.completion_logprobs) != len(
+            self.completion_ids
+        ):
+            raise ValueError(
+                f"logprob length {len(self.completion_logprobs)} != "
                 f"completion length {len(self.completion_ids)}"
             )
 
@@ -52,6 +65,7 @@ class GenOutput:
     token_ids: list[int]
     text: str
     finish_reason: str
+    logprobs: list[float] = dataclasses.field(default_factory=list)
 
 
 class GenerationBackend(Protocol):
@@ -189,6 +203,11 @@ class ToolRolloutEngine:
                 # Model-generated tokens: these are the actions we train on.
                 rollout.completion_ids.extend(output.token_ids)
                 rollout.completion_mask.extend([1] * len(output.token_ids))
+                rollout.completion_logprobs.extend(
+                    output.logprobs
+                    if len(output.logprobs) == len(output.token_ids)
+                    else [0.0] * len(output.token_ids)
+                )
                 rollout.text += output.text
 
                 if rollout.num_tool_calls >= self.max_tool_calls:
@@ -216,6 +235,10 @@ class ToolRolloutEngine:
                     result_ids = self.tokenizer.encode(rendered, add_special_tokens=False)
                     rollout.completion_ids.extend(result_ids)
                     rollout.completion_mask.extend([0] * len(result_ids))
+                    # Tool tokens were not sampled by the policy, so they have no
+                    # sampling logprob. Masked out of the loss, so the value is
+                    # never used -- but the array must stay aligned.
+                    rollout.completion_logprobs.extend([0.0] * len(result_ids))
                     rollout.text += rendered
                     rollout.num_tool_calls += 1
                     if not result.ok:
