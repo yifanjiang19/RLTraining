@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import json
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-generations", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--run-id", default=None,
+                        help="run identifier; defaults to a UTC timestamp. Recorded "
+                             "in run_config.json so a checkpoint can be traced back "
+                             "to the log that produced it.")
     args = parser.parse_args()
+
+    run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
 
     config = load_config(
         args.config,
@@ -120,7 +127,11 @@ def main() -> None:
 
     model_name = config.get("model", "Qwen/Qwen2.5-1.5B-Instruct")
     data_path = Path(config.get("data", "data/train.parquet"))
-    output_dir = config.get("output_dir", "results/grpo")
+    # Timestamped by default so runs never overwrite each other's checkpoints or
+    # saved completions. Without this, results/grpo/completions can silently hold
+    # a mix of runs and there is no way to tell which produced a given rollout.
+    # results/grpo_latest points at the newest run so downstream paths stay stable.
+    output_dir = config.get("output_dir") or f"results/grpo_{run_id}"
     seed = int(config.get("seed", 0))
 
     from datasets import Dataset
@@ -204,13 +215,21 @@ def main() -> None:
     )
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    (Path(output_dir) / "run_config.json").write_text(json.dumps(config, indent=2, default=str))
+    # run_id ties this checkpoint to results/logs/train_<run_id>.log.
+    record = dict(config, run_id=run_id,
+                  started_at=datetime.now(timezone.utc).isoformat())
+    (Path(output_dir) / "run_config.json").write_text(json.dumps(record, indent=2, default=str))
 
-    print(f"==> training: {training_args.max_steps} steps, "
+    print(f"==> run {run_id}: {training_args.max_steps} steps, "
           f"G={training_args.num_generations}, seed={seed}")
     trainer.train()
     trainer.save_model(output_dir)
-    print(f"==> saved to {output_dir}")
+
+    latest = Path("results/grpo_latest")
+    if latest.is_symlink() or latest.exists():
+        latest.unlink()
+    latest.symlink_to(Path(output_dir).resolve(), target_is_directory=True)
+    print(f"==> saved to {output_dir}  (results/grpo_latest -> {output_dir})")
 
 
 if __name__ == "__main__":

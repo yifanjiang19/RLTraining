@@ -40,6 +40,8 @@ search for the named symbol if a number no longer matches.
 | L28 | Instrument the quantities that would reveal silent corruption | RL |
 | L29 | Every go/no-go gate needs a prepared branch | Method |
 | L30 | Decide statistical resolution before running, not after | Method |
+| L31 | Don't bundle independent operations into one shell invocation | Method |
+| L32 | Derive process liveness from an authoritative source, not a name match | Debugging |
 
 ---
 
@@ -464,3 +466,29 @@ without paired tests.
 **Do:** use paired statistics — both arms see identical problems, so it is more
 power for free. Using the full GSM8K test set (1319) over a 500 subsample halves
 the interval for a few extra minutes of compute.
+
+### L31 — Don't bundle independent operations into one shell invocation
+
+A single command patched a config, moved a log, and launched a training run. It
+was rejected — but the patch and the launch had already executed. I then reported
+"the config is unmodified" without checking, which was false: the file on disk and
+the running process both disagreed with me.
+
+**Do:** keep state-changing operations separate, so a rejection or failure leaves a
+knowable state. And after any interrupted command, *verify* state rather than
+inferring it from what you intended.
+
+### L32 — Derive process liveness from an authoritative source, not a name match
+
+Immediately after L31 I checked `pgrep -f "rltool.train.grpo"`, got a hit, and
+reported training was running. The hit was my own bash process, whose command line
+contained that string — the same self-match as L19, two hours after writing L19.
+
+**Do:** for GPU jobs use `nvidia-smi --query-compute-apps=pid`; record the PID at
+launch and check that PID. Any check whose pattern can appear in the checker is
+not a check.
+
+**Meta:** writing a lesson down does not install it. L19 was documented, indexed,
+and still repeated — because the second occurrence wore different clothes
+(cleanup vs. status check). The durable fix is the mechanism (a PID file), not
+the note.

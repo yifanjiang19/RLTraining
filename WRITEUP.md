@@ -182,11 +182,77 @@ final comparison.
 
 ## 4. Results
 
-*(pending — training run in progress)*
+Run `20260718_215900Z` — 200 GRPO steps, seed 0, 1299 s on one H200. Base and
+trained checkpoints evaluated through the identical harness on the held-out test
+splits (GSM8K test n=1319, MATH-500 n=500, HumanEval n=164, MBPP `full/test`
+n=500), same seed, same fixed sandbox.
 
-Will report: the 2×2 (base/trained × tool/no-tool) with paired McNemar p-values
-and bootstrap CIs, plus training curves for reward, completion length, entropy,
-`frac_reward_zero_std` and the importance-sampling ratio.
+### Did RL help? (base vs trained, within each arm)
+
+| benchmark | base+tool | trained+tool | delta [95% CI] | p (McNemar) |
+|---|---|---|---|---|
+| GSM8K | 25.6% | **68.3%** | **+42.7** [+39.9, +45.6] | <0.0001 |
+| MATH-500 | 32.0% | **48.2%** | **+16.2** [+11.6, +20.8] | <0.0001 |
+| HumanEval | 36.6% | **45.1%** | **+8.5** [+3.0, +14.0] | 0.0066 |
+| MBPP | 37.2% | 39.6% | +2.4 [+0.0, +4.8] | 0.065 |
+
+The **no-tool** arm barely moved over the same training: GSM8K +1.4 (p=0.16),
+MATH-500 +1.2 (p=0.50), HumanEval −5.5 (p=0.06), MBPP +2.8 (p=0.009). Three of
+four are indistinguishable from noise.
+
+That contrast is the point of the 2×2. Gains are concentrated in the arm where
+the tool is available, so what improved is tool-augmented performance
+specifically, not general ability.
+
+### Did the tool help? (tool vs no-tool, within each model)
+
+| benchmark | base | trained |
+|---|---|---|
+| GSM8K | **−34.0** (p<0.0001) | **+7.3** (p<0.0001) |
+| MATH-500 | −17.0 (p<0.0001) | −2.0 (p=0.46) |
+| HumanEval | −20.1 (p<0.0001) | −6.1 (p=0.15) |
+| MBPP | −0.8 (p=0.74) | −1.2 (p=0.56) |
+
+**The headline is the GSM8K sign flip.** For the base model the tool was a
+34-point liability; after training it is a 7.3-point asset. On the other three
+benchmarks training removed most of the penalty but did not flip it — the tool
+arm is now statistically indistinguishable from no-tool rather than clearly worse.
+
+### How much of this is formatting?
+
+A large share. GSM8K answer rate went 44.5% → 99.2%: the base model frequently
+solved the problem and then stated the answer in prose, scoring zero. Conditioning
+on rollouts that produced *any* parseable answer, accuracy went 57.5% → 68.9% —
+so roughly 11 points is better answering and the remainder is answering at all.
+
+Both are genuine learned behaviour and both were rewarded, but "learned to emit
+`\boxed{}` reliably" is a weaker claim than "got better at mathematics," and the
+data does not support the stronger one.
+
+### Training curves
+
+`results/curves/training.png` (six panels: reward by domain, zero-advantage
+fraction, completion length, entropy, gradient norm, importance-sampling ratio).
+
+- **Reward** rose 0.30 → ~0.62 (math) and 0.19 → ~0.43 (code), steeply to about
+  step 120, then plateauing.
+- **Entropy fell 0.7 → 0.17**, a 75% decline. Expected with `beta=0` (no KL
+  penalty) and consistent with the policy committing to one output format, but it
+  is also the signature of early policy collapse. At 0.17 there is little
+  exploration left; a rerun should add a small KL or entropy term.
+- **Gradient norm** stable at 1–3 throughout, no spikes or vanishing.
+- **Importance-sampling ratio** 0.85–1.15 around 1.0 for all 200 steps —
+  the rollout and training backends agree (contrast the pre-fix run at ~1e-4).
+- **`frac_reward_zero_std`** oscillated 0.0–0.75, commonly 0.25–0.5: with only 4
+  unique prompts per step, typically 1–2 of them produced no gradient at all.
+
+### Rollout inspection
+
+`results/grpo_latest/completions/` holds all 200 steps of trajectories; browse
+with `python -m rltool.eval.show_rollouts --task code --step 200`. Sampled
+high-reward code rollouts show the intended pattern — write the function, execute
+it on the example, verify the output, submit in `<solution>` tags — with no
+reward hacking visible in the sample inspected.
 
 ---
 

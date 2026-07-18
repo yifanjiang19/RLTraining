@@ -69,7 +69,7 @@ def series(records: list[dict], key: str) -> tuple[list[int], list[float]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--log", type=Path, default=Path("results/logs/train_main.log"))
+    parser.add_argument("--log", type=Path, default=Path("results/logs/train_latest.log"))
     parser.add_argument("--out", type=Path, default=Path("results/curves/training.png"))
     parser.add_argument("--title", default="GRPO — Qwen2.5-1.5B-Instruct with code tool")
     args = parser.parse_args()
