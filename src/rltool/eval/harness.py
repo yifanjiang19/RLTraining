@@ -21,6 +21,7 @@ from rltool.tools.loop import Rollout, ToolRolloutEngine, VLLMBackend
 from rltool.tools.protocol import (
     ToolProtocol,
     answer_reminder,
+    extract_imports,
     no_tool_system_prompt,
 )
 
@@ -46,6 +47,28 @@ class EvalSummary:
     n: int
     correct: int
     records: list[EvalRecord]
+    # Second grading of the SAME rollouts. Grading twice from one generation pass
+    # is not just cheaper -- it removes a confound. When strict and lenient came
+    # from separate vLLM processes, 50/164 HumanEval generations differed despite
+    # temperature 0, producing "gaps" that were impossible in principle (lenient
+    # can only add extractions, never remove one).
+    lenient_correct: int | None = None
+    lenient_records: list[EvalRecord] | None = None
+    # Full rollout text, kept in memory only -- never written to the results JSON,
+    # which would balloon it. Dumped to .txt by run_eval --dump-rollouts.
+    texts: list[str] | None = None
+
+    @property
+    def lenient_accuracy(self) -> float | None:
+        if self.lenient_correct is None:
+            return None
+        return self.lenient_correct / max(self.n, 1)
+
+    @property
+    def lenient_answer_rate(self) -> float | None:
+        if self.lenient_records is None:
+            return None
+        return sum(1 for r in self.lenient_records if r.extracted) / max(self.n, 1)
 
     @property
     def accuracy(self) -> float:
@@ -80,6 +103,7 @@ class EvalHarness:
         max_tool_calls: int = 3,
         max_completion_tokens: int = 2048,
         tool_timeout_s: float = 5.0,
+        max_repair_turns: int = 0,
         lenient: bool = False,
         reminder: bool = False,
     ) -> None:
@@ -97,6 +121,7 @@ class EvalHarness:
             max_tool_calls=max_tool_calls,
             max_completion_tokens=max_completion_tokens,
             tool_timeout_s=tool_timeout_s,
+            max_repair_turns=max_repair_turns,
         )
 
     def _prompt_ids(self, example: Example, use_tool: bool) -> list[int]:
@@ -137,77 +162,34 @@ class EvalHarness:
                 max_tool_calls=0,
                 max_completion_tokens=self.max_completion_tokens,
             )
-        return engine.generate(prompts, temperature=temperature, seed=seed)
-
-    @staticmethod
-    def _lenient_code_answer(text: str) -> str | None:
-        """DIAGNOSTIC ONLY: the last <python> block, when no <solution> was given.
-
-        Parallel to the math fallback. A rollout that writes a working function
-        inside <python>, runs it, sees it pass, and then stops without repeating
-        it in <solution> has demonstrably solved the problem -- the strict scorer
-        records zero because of a missing wrapper, not a missing solution. Taking
-        the executed code is the code analogue of taking the last computed number.
-        """
-        import re
-
-        blocks = re.findall(r"<python>\s*\n?(.*?)(?:</python>|$)", text, re.DOTALL)
-        for block in reversed(blocks):
-            if "def " in block:
-                return block.strip()
-        return None
-
-    @staticmethod
-    def _lenient_code_answer(text: str) -> str | None:
-        """DIAGNOSTIC ONLY: the last <python> block defining a function.
-
-        Justified by reading the failures rather than assuming them. The dominant
-        pattern is the model writing the function inside <python>, running it,
-        narrating "Correct on both cases." -- a phrase lifted verbatim from the
-        few-shot demo -- and stopping, without ever emitting <solution>. It
-        reproduces the demonstration's narration but truncates before its final
-        step, exactly as the math arm reproduces the tool call but omits \boxed{}.
-
-        The executed block is therefore what the model treats as its answer, which
-        makes it the code analogue of taking the last computed number.
-        """
-        import re
-
-        blocks = re.findall(r"<python>\s*\n?(.*?)(?:</python>|$)", text, re.DOTALL)
-        for block in reversed(blocks):
-            if "def " in block:
-                return block.strip()
-        return None
-
-    @staticmethod
-    def _lenient_math_answer(text: str) -> str | None:
-        """DIAGNOSTIC ONLY: last number in the text, when \boxed{} is absent.
-
-        Never used for the training reward -- a lenient extractor would let the
-        policy earn reward without learning the output contract, and RL exploits
-        exactly that kind of slack. It exists to separate two questions the strict
-        number conflates: "did the model solve it?" from "did the model format the
-        answer as asked?". Reported alongside the strict score, never instead.
-        """
-        import re
-
-        matches = re.findall(r"-?\d[\d,]*\.?\d*", text.replace("$", " "))
-        return matches[-1].replace(",", "") if matches else None
+        preambles = [
+            extract_imports(e.question) if e.task_type == "code" else ""
+            for e in examples
+        ]
+        # Only code problems carry a task; math gets None, so the repair branch
+        # is unreachable there.
+        code_tasks = [
+            e.to_code_task() if e.task_type == "code" else None for e in examples
+        ]
+        return engine.generate(
+            prompts, temperature=temperature, seed=seed,
+            preambles=preambles, code_tasks=code_tasks,
+        )
 
     def grade(
-        self, examples: list[Example], rollouts: list[Rollout]
+        self, examples: list[Example], rollouts: list[Rollout],
+        lenient: bool | None = None,
     ) -> list[EvalRecord]:
         records: list[EvalRecord] = []
         code_indices: list[int] = []
 
         for i, (example, rollout) in enumerate(zip(examples, rollouts)):
-            extracted = self.protocol.extract_answer(rollout.text, example.task_type)
-            if extracted is None and self.lenient:
-                extracted = (
-                    self._lenient_math_answer(rollout.text)
-                    if example.task_type == "math"
-                    else self._lenient_code_answer(rollout.text)
-                )
+            # One cascade, owned by the protocol, so evaluation and the training
+            # reward cannot drift apart in what counts as an answer.
+            use_lenient = self.lenient if lenient is None else lenient
+            extracted = self.protocol.extract_answer(
+                rollout.text, example.task_type, lenient=use_lenient
+            )
             record = EvalRecord(
                 task_id=example.task_id,
                 source=example.source,
@@ -248,11 +230,25 @@ class EvalHarness:
         seed: int | None = None,
     ) -> EvalSummary:
         rollouts = self.rollout(examples, use_tool, temperature, seed)
-        records = self.grade(examples, rollouts)
+        records = self.grade(examples, rollouts, lenient=False)
+        # Lenient differs only where strict extracted nothing; everywhere else the
+        # extraction, and therefore the verdict, is identical. Re-grading only the
+        # differing subset avoids doubling sandbox load on the code benchmarks.
+        gaps = [i for i, r in enumerate(records) if not r.extracted]
+        lenient_records = list(records)
+        if gaps:
+            regraded = self.grade(
+                [examples[i] for i in gaps], [rollouts[i] for i in gaps], lenient=True
+            )
+            for i, rec in zip(gaps, regraded):
+                lenient_records[i] = rec
         return EvalSummary(
             name=name,
             use_tool=use_tool,
             n=len(records),
+            lenient_correct=sum(1 for r in lenient_records if r.correct),
+            lenient_records=lenient_records,
+            texts=[r.text for r in rollouts],
             correct=sum(1 for r in records if r.correct),
             records=records,
         )

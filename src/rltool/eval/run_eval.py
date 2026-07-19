@@ -43,6 +43,53 @@ def load_model(model_path: str, seed: int, gpu_fraction: float, max_len: int):
     )
 
 
+def _dump(directory: Path, name: str, arm: str, args, examples, summary) -> None:
+    """Write every rollout in full, with the metadata needed to audit a verdict."""
+    directory.mkdir(parents=True, exist_ok=True)
+    # Filename encodes model AND prompt variant. Without the model tag, base and
+    # trained runs of the same setting overwrite each other; without the variant
+    # tag, reason-first overwrites plain few-shot.
+    model_tag = "trained" if "/" in args.model and "grpo" in args.model else "base"
+    if arm == "no_tool":
+        prompt_tag = "no_tool"
+    elif args.no_few_shot:
+        prompt_tag = "rules_only"
+    elif args.reason_first:
+        prompt_tag = "reason_first"
+    else:
+        prompt_tag = "few_shot"
+    path = directory / f"{model_tag}__{prompt_tag}__{name}.txt"
+    lenient = summary.lenient_records or summary.records
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(f"# model={model_tag}  setting={prompt_tag}  benchmark={name}\n")
+        fh.write(f"# checkpoint={args.model}\n")
+        fh.write(f"# n={summary.n}  strict={summary.accuracy:.1%}  "
+                 f"lenient={summary.lenient_accuracy:.1%}  seed={args.seed}\n")
+        fh.write("# STRICT requires <answer></answer> ; LENIENT falls back to the "
+                 "model's stated answer\n")
+        for i, (ex, rec, lrec, text) in enumerate(
+            zip(examples, summary.records, lenient, summary.texts)
+        ):
+            fh.write("\n" + "=" * 100 + "\n")
+            fh.write(f"[{i}] {ex.task_id}   GOLD={ex.answer}\n")
+            fh.write(f"    strict={'PASS' if rec.correct else 'FAIL'} "
+                     f"(extracted={rec.extracted!r})   "
+                     f"lenient={'PASS' if lrec.correct else 'FAIL'} "
+                     f"(extracted={lrec.extracted!r})\n")
+            fh.write(f"    tool_calls={rec.num_tool_calls}  tool_errors={rec.tool_errors}  "
+                     f"tokens={rec.completion_tokens}  finish={rec.finish_reason}\n")
+            fh.write("-" * 100 + "\nQUESTION:\n" + ex.question.strip() + "\n")
+            fh.write("-" * 100 + "\nROLLOUT:\n" + text.strip() + "\n")
+            word = lambda ok: "CORRECT" if ok else "WRONG  "
+            fh.write("-" * 100 + "\n")
+            fh.write(f"VERDICT   strict = {word(rec.correct)}   "
+                     f"lenient = {word(lrec.correct)}\n")
+            fh.write(f"          gold = {ex.answer}\n")
+            fh.write(f"          strict extracted  = {rec.extracted!r}\n")
+            fh.write(f"          lenient extracted = {lrec.extracted!r}\n")
+    print(f"    dumped {summary.n} rollouts -> {path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
@@ -60,12 +107,20 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--gpu-fraction", type=float, default=0.85)
     parser.add_argument("--sandbox-uds", default="/run/rltool/exec.sock")
+    parser.add_argument("--reason-first", action="store_true",
+                        help="ablation: prompt and demos that reason before "
+                             "computing, instead of 'do not reason at length'")
+    parser.add_argument("--dump-rollouts", type=Path, default=None,
+                        help="directory to write full rollout trajectories as .txt")
     parser.add_argument("--answer-reminder", action="store_true",
                         help="append a format reminder to the user turn "
                              "(ablation; changes the trained prompt)")
+    parser.add_argument("--repair-turns", type=int, default=0,
+                        help="after a <solution>, run the PUBLIC test subset and "
+                             "let the model revise. Reward stays on held-out tests.")
     parser.add_argument("--lenient", action="store_true",
                         help="DIAGNOSTIC: for math, fall back to the last number "
-                             "when \\boxed{} is missing. Separates solving from "
+                             "when <answer></answer> is missing. Separates solving from "
                              "formatting; never used for the training reward.")
     parser.add_argument("--no-few-shot", action="store_true",
                         help="rules-only ablation: system prompt without the "
@@ -82,11 +137,13 @@ def main() -> None:
         llm=llm,
         tokenizer=tokenizer,
         protocol=get_protocol(args.protocol, args.max_tool_calls,
-                              few_shot=not args.no_few_shot),
+                              few_shot=not args.no_few_shot,
+                              reason_first=args.reason_first),
         sandbox=SandboxClient(uds=args.sandbox_uds),
         max_tool_calls=args.max_tool_calls,
         max_completion_tokens=args.max_completion_tokens,
         lenient=args.lenient,
+        max_repair_turns=args.repair_turns,
         reminder=args.answer_reminder,
     )
 
@@ -121,16 +178,23 @@ def main() -> None:
             elapsed = time.time() - started
             ci = wilson_ci(summary.correct, summary.n)
             print(
-                f"    {name:10s} {arm:8s} acc={ci}  "
+                f"    {name:10s} {arm:8s} strict={summary.accuracy:.1%} "
+                f"lenient={summary.lenient_accuracy:.1%}  "
                 f"answered={summary.answer_rate:.1%}  "
                 f"tools={summary.mean_tool_calls:.2f}  "
                 f"len={summary.mean_completion_tokens:.0f}  "
                 f"({elapsed:.0f}s)"
             )
+            if args.dump_rollouts and summary.texts:
+                _dump(args.dump_rollouts, name, arm, args, examples, summary)
+
             results["benchmarks"][name][arm] = {
                 "n": summary.n,
                 "correct": summary.correct,
                 "accuracy": summary.accuracy,
+                "lenient_accuracy": summary.lenient_accuracy,
+                "lenient_correct": summary.lenient_correct,
+                "lenient_answer_rate": summary.lenient_answer_rate,
                 "ci": [ci.low, ci.high],
                 "answer_rate": summary.answer_rate,
                 "mean_tool_calls": summary.mean_tool_calls,
@@ -140,6 +204,9 @@ def main() -> None:
                 # Per-task outcomes are what make the paired comparison possible
                 # later; without them only unpaired tests are available.
                 "records": [dataclasses.asdict(r) for r in summary.records],
+                "lenient_records": [
+                    dataclasses.asdict(r) for r in (summary.lenient_records or [])
+                ],
             }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
