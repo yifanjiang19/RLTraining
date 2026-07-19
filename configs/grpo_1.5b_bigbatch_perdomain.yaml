@@ -1,0 +1,150 @@
+# Per-domain prompts: adaptive for math, no-tool for code.
+#
+# Differs from grpo_1.5b_bigbatch.yaml by `adaptive_tool: true` and
+# `code_no_tool: true`. Both are measured responses to the same finding: this
+# model does better on both domains when the tool is de-emphasised.
+#
+# MATH -- adaptive_tool. Tool calls per GSM8K rollout fell monotonically across
+# training (base 0.99 -> ck70 0.35) while accuracy rose 26.8 -> 73.5. GRPO
+# discovered a gating policy on its own; this states it up front. Base-model
+# measurement of the prompt, GSM8K / MATH-500 strict:
+#
+#   no tool       60.3 / 52.0   tools 0.00
+#   few-shot      26.7 / 31.2   tools 0.99
+#   rules only    34.8 / 40.4   tools 0.04
+#   adaptive      50.6 / 31.6   tools 0.56   <- the only partial gate any prompt
+#                                               has produced
+# See adaptive.md.
+#
+# CODE -- code_no_tool. The no-tool system prompt, no demos, engine budget intact.
+# Measured, EvalPlus prompt, HumanEval / MBPP strict:
+#
+#   ck70, few-shot/tool prompt   55.5 / 46.4
+#   ck70, no-tool prompt         57.3 / 49.4
+#   base, no-tool prompt         59.8 / 48.8
+#
+# The base model beats the trained checkpoint on HumanEval under this prompt,
+# which is why the code half of the run is worth redoing. The tool prompt
+# handicaps code: tokens go to calls the model uses badly (55% of HumanEval calls
+# define a function and never invoke it) and it often never emits <solution>.
+#
+# READ THIS BEFORE RUNNING -- two honest caveats:
+#
+# 1. adaptive does NOT beat no-tool on the base model (50.6 vs 60.3 GSM8K), and
+#    its gate is not difficulty-aware: rollouts that called the tool scored 51.3%
+#    against 49.8% for those that did not -- a 1.5-point difference on GSM8K.
+#    The bet is that RL sharpens an existing partial gate more easily than it
+#    builds one from 0.99. That bet is untested.
+# 2. The code numbers above were all taken at repair=4. There is no no-tool-prompt
+#    measurement at repair=0, so the config's max_repair_turns: 0 is an
+#    extrapolation from repair contributing 1 recovery in 244 failures.
+
+model: Qwen/Qwen2.5-1.5B-Instruct
+data: data/train.parquet.new_6740
+seed: 0
+
+# --- rollout -----------------------------------------------------------------
+protocol: fenced            # fenced | json -- set by the preflight A/B, not by assumption
+few_shot: true              # demonstration turns. false = "rules only", which measured
+                            # 0.04 tool calls/rollout: near-zero variance for GRPO to act on
+reason_first: false
+adaptive_tool: true     # math only: call Python when the arithmetic warrants it
+code_no_tool: true      # code only: no-tool system prompt, no demos, engine intact         # true swaps in "state the relationship, then compute" rules
+                            # and matching demos. Ablated on the base model: helped GSM8K
+                            # strict (+14.4) but hurt MATH-500 and HumanEval
+max_tool_calls: 3
+max_repair_turns: 5     # Set deliberately against the eval evidence, to test
+                        # whether repair behaves differently DURING TRAINING than
+                        # it does at eval time. At eval on ck70 it did not help:
+                        # 5 recoveries in 257 failed public tests across repair
+                        # 1/2/3/4, and 224 of 500 MBPP rollouts burned the whole
+                        # budget without ever passing.
+                        #
+                        # The argument for trying it anyway: at eval the policy is
+                        # frozen, so a revision it cannot produce is simply lost.
+                        # In training the <test_result> turns are masked out of the
+                        # loss but the model's own revisions are not, so a rare
+                        # successful repair is reinforced and could compound. That
+                        # mechanism does not exist at eval and has never been
+                        # tested.
+                        #
+                        # WATCH THESE -- the costs are measured, the benefit is not:
+                        #  * Turn budget is max_tool_calls + max_repair_turns + 1
+                        #    = 3 + 5 + 1 = 9 generation turns per rollout, against
+                        #    5 before. Turns are SERIAL, so step time rises roughly
+                        #    in proportion to turns actually used.
+                        #  * Length grew 166 -> 330 tokens going from repair 0 -> 4
+                        #    on MBPP. Longer sequences raise peak activation memory,
+                        #    which is what OOM'd run 20260719_031952Z. ptbs is 4 and
+                        #    max_completion_tokens is 1024, so there is headroom --
+                        #    but watch completions/clipped_ratio: rollouts hitting
+                        #    the 1024 cap mid-repair are truncated, not repaired.
+                        #  * With code_no_tool the model makes no tool calls, so all
+                        #    3 tool turns go unused and the loop exits early. The
+                        #    real budget is ~6 turns, not 9.         # after a <solution>, run the PUBLIC test subset (1 of N)
+                            # and let the model revise once. Reward switches to the
+                            # HELD-OUT remainder automatically -- rewarding on the shown
+                            # test would reward memorising what it was just told.
+                            #
+                            # Measured on the base model (--repair-turns 0 vs 1):
+                            #   HumanEval  41.5 -> 45.1  (+3.7, p=0.031, 6 fixed / 0 broken)
+                            #   MBPP       37.4 -> 37.2  (no change; only 3 asserts, so the
+                            #                             1 public test says little about the 2 held out)
+                            # 103/126 HumanEval rollouts revised after feedback.
+                            # Set to 0 to disable.
+
+max_completion_tokens: 1024
+max_tokens_per_turn: 1024
+tool_timeout_s: 5.0
+sandbox_uds: /run/rltool/exec.sock
+
+# --- GRPO --------------------------------------------------------------------
+num_generations: 8          # G: group size for the advantage baseline
+temperature: 1.0
+beta: 0.0                   # no KL penalty; entropy is monitored instead
+loss_type: dapo             # token-level normalization
+
+# --- optimisation ------------------------------------------------------------
+# 4 x 64 = 256 generations/step at G=16 -> 16 unique prompts per update step.
+#
+# per_device_train_batch_size is the MICROBATCH for the backward pass and is what
+# sets PEAK activation memory; gradient_accumulation_steps runs more passes
+# sequentially and adds essentially none. So ptbs is the OOM knob and accum is the
+# free one.
+#
+# ptbs 8 -> 4 is the fix for the OOM that killed run 20260719_031952Z at step
+# 64/150 (tried to allocate 15.35 GiB, 5.44 GiB free). The cause was NOT gradual
+# length growth -- mean completion length only moved 203 -> 231 over the run. It
+# was the MAXIMUM in a microbatch: sequences pad to the longest member, and one
+# 2033-token rollout forces all 8 to that length. Halving ptbs halves that peak.
+# max_completion_tokens 2048 -> 1024 bounds the worst case directly; clipped_ratio
+# was only 3% at 2048 with mean length 231, so the cost is small.
+#
+# G 8 -> 16 doubles the group backing each advantage estimate. Measured on the
+# crashed run, P(all G rollouts scoring identically -> zero gradient) falls from
+# 0.0398 to 0.0016 for code and 0.0106 to 0.0001 for math.
+#
+# accum 16 -> 64 is what keeps 16 unique prompts per step while G doubles. At a
+# fixed 128 generations, G=16 would have given only 8 prompts -- undoing the whole
+# reason this config exists. Prompt diversity matters because GRPO's baseline is
+# the within-group mean: at 4 prompts/step the measured frac_reward_zero_std ran
+# 0.25-0.50, at 16 it ran ~0.30 with a much smaller cost per dead group.
+#
+# Cost is time, not memory: ~60s/step against ~31s, so ~2.5h for 150 steps.
+learning_rate: 1.0e-6
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 64
+max_steps: 150
+warmup_steps: 5
+max_grad_norm: 1.0
+gradient_checkpointing: true
+max_model_len: 4096
+
+# --- memory ------------------------------------------------------------------
+vllm_gpu_fraction: 0.30
+
+# --- logging -----------------------------------------------------------------
+logging_steps: 1
+save_steps: 10
+save_total_limit: 2
+report_to: none

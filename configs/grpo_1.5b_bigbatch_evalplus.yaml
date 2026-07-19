@@ -1,0 +1,144 @@
+# EvalPlus-prompt + rebalanced-mix variant of grpo_1.5b_bigbatch.yaml.
+#
+# WARNING: this config differs from grpo_1.5b_bigbatch.yaml in TWO ways --
+# `evalplus_prompt: true` AND `code_fraction: 0.5`. It is therefore NOT a paired
+# control: if it underperforms, the two knobs are confounded and you cannot tell
+# which caused it. To attribute an effect, run each knob separately against the
+# baseline config first.
+#
+# What it does: the question becomes a docstring containing the description AND
+# the first test, matching the format behind published MBPP numbers. Verified
+# against MbppPlus-v0.2.0.jsonl, whose `prompt` field is literally
+#
+#     """
+#     Write a function to find the shared elements from the given two lists.
+#     assert set(similar_elements((3, 4, 5, 6),(5, 7, 4, 10))) == set((4, 5))
+#     """
+#
+# Coverage by source (the flag is a no-op where there is no test to show):
+#
+#   KodCode  5661 rows  pytest   -> first `def test_*` function shown
+#   MBPP      337 rows  asserts  -> first assert shown, EvalPlus-style
+#   math    13131 rows           -> unaffected
+#
+# READ THIS BEFORE RUNNING. Measured on MBPP, eval only, graded on all 3 asserts:
+#
+#   model           our prompt      EvalPlus prompt
+#   base            37.2            33.0   (answer rate 97.4% -> 82.6%)
+#   checkpoint-50   41.4            45.4   (answer rate 99.6% -> 99.4%)
+#
+# The format HURTS the base model and helps the trained one. The docstring frame
+# pushes an untrained model toward code completion and away from emitting
+# <solution>, which the extractor needs -- base answer rate fell 15 points and a
+# 10-point strict/lenient gap opened where there was none.
+#
+# That asymmetry is the risk for TRAINING specifically. Early rollouts come from a
+# model that behaves like the base one, so this prompt may suppress the output
+# format the reward depends on at exactly the point where GRPO needs signal.
+# Watch `answer rate` and the code reward over the first ~20 steps; if code reward
+# sits near zero while math climbs, the format is being suppressed and the run is
+# not worth continuing.
+#
+# The upside if it works: the shown test pins argument order, return type and one
+# worked example, which is specification the bare description does not carry.
+#
+# Note the reward stays on the HELD-OUT split (max_repair_turns: 1 -> split_tests),
+# and Example._first_test() deliberately shows the same test split_tests treats as
+# public, so the shown test is never also the graded one.
+
+model: Qwen/Qwen2.5-1.5B-Instruct
+data: data/train.parquet
+seed: 0
+
+# --- rollout -----------------------------------------------------------------
+protocol: fenced            # fenced | json -- set by the preflight A/B, not by assumption
+few_shot: true              # demonstration turns. false = "rules only", which measured
+                            # 0.04 tool calls/rollout: near-zero variance for GRPO to act on
+reason_first: false
+evalplus_prompt: true   # difference 1/2 from grpo_1.5b_bigbatch: show the first
+                        # test in the question (see header)
+code_fraction: 0.5      # difference 2/2: downsample math so code is half the mix.
+                        # Natural mix is 13131 math / 5998 code (69/31); this
+                        # keeps all 5998 code and samples 5998 math -> 11996 rows.
+                        # 150 steps x 16 prompts = 2400 prompts consumed, so the
+                        # smaller pool is not a constraint.
+                        #
+                        # Measured caveat, run 20260719_031952Z over 64 steps:
+                        # code was NOT gradient-starved. Late-run within-group
+                        # std was 0.439 (code) vs 0.491 (math), and P(all 8
+                        # rollouts identical) = 4.0% code vs 1.1% math -- code
+                        # groups produced gradient nearly every step. Code simply
+                        # learned ~3x slower: +0.068 vs +0.208 mean reward.
+                        # So this raises code's share of each update ~1.6x but
+                        # does not address why code learns slowly, and it spends
+                        # math data to do it.         # true swaps in "state the relationship, then compute" rules
+                            # and matching demos. Ablated on the base model: helped GSM8K
+                            # strict (+14.4) but hurt MATH-500 and HumanEval
+max_tool_calls: 3
+max_repair_turns: 3         # after a <solution>, run the PUBLIC test subset (1 of N)
+                            # and let the model revise once. Reward switches to the
+                            # HELD-OUT remainder automatically -- rewarding on the shown
+                            # test would reward memorising what it was just told.
+                            #
+                            # Measured on the base model (--repair-turns 0 vs 1):
+                            #   HumanEval  41.5 -> 45.1  (+3.7, p=0.031, 6 fixed / 0 broken)
+                            #   MBPP       37.4 -> 37.2  (no change; only 3 asserts, so the
+                            #                             1 public test says little about the 2 held out)
+                            # 103/126 HumanEval rollouts revised after feedback.
+                            # Set to 0 to disable.
+
+max_completion_tokens: 1024
+max_tokens_per_turn: 1024
+tool_timeout_s: 5.0
+sandbox_uds: /run/rltool/exec.sock
+
+# --- GRPO --------------------------------------------------------------------
+num_generations: 16          # G: group size for the advantage baseline
+temperature: 1.0
+beta: 0.0                   # no KL penalty; entropy is monitored instead
+loss_type: dapo             # token-level normalization
+
+# --- optimisation ------------------------------------------------------------
+# 4 x 64 = 256 generations/step at G=16 -> 16 unique prompts per update step.
+#
+# per_device_train_batch_size is the MICROBATCH for the backward pass and is what
+# sets PEAK activation memory; gradient_accumulation_steps runs more passes
+# sequentially and adds essentially none. So ptbs is the OOM knob and accum is the
+# free one.
+#
+# ptbs 8 -> 4 is the fix for the OOM that killed run 20260719_031952Z at step
+# 64/150 (tried to allocate 15.35 GiB, 5.44 GiB free). The cause was NOT gradual
+# length growth -- mean completion length only moved 203 -> 231 over the run. It
+# was the MAXIMUM in a microbatch: sequences pad to the longest member, and one
+# 2033-token rollout forces all 8 to that length. Halving ptbs halves that peak.
+# max_completion_tokens 2048 -> 1024 bounds the worst case directly; clipped_ratio
+# was only 3% at 2048 with mean length 231, so the cost is small.
+#
+# G 8 -> 16 doubles the group backing each advantage estimate. Measured on the
+# crashed run, P(all G rollouts scoring identically -> zero gradient) falls from
+# 0.0398 to 0.0016 for code and 0.0106 to 0.0001 for math.
+#
+# accum 16 -> 64 is what keeps 16 unique prompts per step while G doubles. At a
+# fixed 128 generations, G=16 would have given only 8 prompts -- undoing the whole
+# reason this config exists. Prompt diversity matters because GRPO's baseline is
+# the within-group mean: at 4 prompts/step the measured frac_reward_zero_std ran
+# 0.25-0.50, at 16 it ran ~0.30 with a much smaller cost per dead group.
+#
+# Cost is time, not memory: ~60s/step against ~31s, so ~2.5h for 150 steps.
+learning_rate: 1.0e-6
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 64
+max_steps: 150
+warmup_steps: 5
+max_grad_norm: 1.0
+gradient_checkpointing: true
+max_model_len: 4096
+
+# --- memory ------------------------------------------------------------------
+vllm_gpu_fraction: 0.30
+
+# --- logging -----------------------------------------------------------------
+logging_steps: 1
+save_steps: 10
+save_total_limit: 20
+report_to: none

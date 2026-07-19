@@ -1,0 +1,109 @@
+# Rules-only prompt variant of grpo_1.5b_bigbatch.yaml.
+#
+# Identical in every respect except `few_shot: false`, so a paired comparison
+# against that config isolates the demonstration turns.
+#
+# READ THIS BEFORE RUNNING. On the base model, rules-only measured:
+#
+#   benchmark   tool calls/rollout   strict/lenient
+#   GSM8K       0.04                 34.8 / 55.8
+#   MATH-500    0.05                 40.4 / 44.6
+#   HumanEval   0.00                 36.6 / 36.6
+#   MBPP        0.00                 38.0 / 38.0
+#
+# On both code benchmarks it never called the tool once across 664 problems.
+# That is the problem for RL, not the low score: GRPO's advantage is the spread
+# of rewards within a group of G=8 rollouts, and if none of the 8 calls the tool,
+# there is no tool-use behaviour anywhere in the group to reinforce or penalise.
+# The gradient can only push on what the policy already does sometimes.
+#
+# So the likely outcome is that this run improves the *answer format* -- which
+# rules-only also gets wrong, 57.2% answer rate on GSM8K -- while tool use stays
+# near zero, and it ends up an expensive reproduction of the no-tool arm.
+#
+# What would make it informative anyway:
+#
+#   1. It is the honest control for the claim "few-shot demos are what made RL
+#      work". That claim currently rests on base-model measurements taken before
+#      any training; nobody has checked whether GRPO can bootstrap tool use from
+#      a 4% base rate given 150 steps.
+#   2. If tool use DOES climb from 0.04, that is a real and surprising result --
+#      it would mean the demos are a convenience rather than a prerequisite.
+#
+# Watch `rewards/*/mean` against the run's own tool-call rate, not against the
+# few-shot run's reward. The two are not comparable step-for-step: they see
+# different prompts and start from different behaviour.
+
+model: Qwen/Qwen2.5-1.5B-Instruct
+data: data/train.parquet
+seed: 0
+
+# --- rollout -----------------------------------------------------------------
+protocol: fenced
+few_shot: false             # <-- THE ONLY INTENDED DIFFERENCE from grpo_1.5b_bigbatch.
+                            # System prompt describes the <python>/</python> format in
+                            # prose; no demonstration turns. See protocol.py _MATH_RULES
+                            # and _CODE_RULES, and PROMPTS.md section "rules only".
+reason_first: false
+max_tool_calls: 3
+max_repair_turns: 1         # kept at 1 to match the few-shot run. Note this interacts
+                            # with few_shot: false -- repair fires only after a
+                            # <solution>, and rules-only produced a parseable answer on
+                            # 89.0% of HumanEval / 99.4% of MBPP, so the trigger is
+                            # reached. It is tool *calls* that are absent, not solutions.
+
+max_completion_tokens: 1024
+max_tokens_per_turn: 1024
+tool_timeout_s: 5.0
+sandbox_uds: /run/rltool/exec.sock
+
+# --- GRPO --------------------------------------------------------------------
+num_generations: 16
+temperature: 1.0
+beta: 0.0
+loss_type: dapo
+
+# --- optimisation ------------------------------------------------------------
+# 4 x 64 = 256 generations/step at G=16 -> 16 unique prompts per update step.
+#
+# per_device_train_batch_size is the MICROBATCH for the backward pass and is what
+# sets PEAK activation memory; gradient_accumulation_steps runs more passes
+# sequentially and adds essentially none. So ptbs is the OOM knob and accum is the
+# free one.
+#
+# ptbs 8 -> 4 is the fix for the OOM that killed run 20260719_031952Z at step
+# 64/150 (tried to allocate 15.35 GiB, 5.44 GiB free). The cause was NOT gradual
+# length growth -- mean completion length only moved 203 -> 231 over the run. It
+# was the MAXIMUM in a microbatch: sequences pad to the longest member, and one
+# 2033-token rollout forces all 8 to that length. Halving ptbs halves that peak.
+# max_completion_tokens 2048 -> 1024 bounds the worst case directly; clipped_ratio
+# was only 3% at 2048 with mean length 231, so the cost is small.
+#
+# G 8 -> 16 doubles the group backing each advantage estimate. Measured on the
+# crashed run, P(all G rollouts scoring identically -> zero gradient) falls from
+# 0.0398 to 0.0016 for code and 0.0106 to 0.0001 for math.
+#
+# accum 16 -> 64 is what keeps 16 unique prompts per step while G doubles. At a
+# fixed 128 generations, G=16 would have given only 8 prompts -- undoing the whole
+# reason this config exists. Prompt diversity matters because GRPO's baseline is
+# the within-group mean: at 4 prompts/step the measured frac_reward_zero_std ran
+# 0.25-0.50, at 16 it ran ~0.30 with a much smaller cost per dead group.
+#
+# Cost is time, not memory: ~60s/step against ~31s, so ~2.5h for 150 steps.
+learning_rate: 1.0e-6
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 64
+max_steps: 150
+warmup_steps: 5
+max_grad_norm: 1.0
+gradient_checkpointing: true
+max_model_len: 4096
+
+# --- memory ------------------------------------------------------------------
+vllm_gpu_fraction: 0.30
+
+# --- logging -----------------------------------------------------------------
+logging_steps: 1
+save_steps: 50
+save_total_limit: 2
+report_to: none

@@ -27,41 +27,47 @@ max_repair_turns: 0         # DISABLED in this config -- the control for the bat
                             #   MBPP       37.4 -> 37.2  (no change)
                             # It also roughly doubles wall clock on code rollouts.
 
-max_completion_tokens: 2048
+max_completion_tokens: 1024
 max_tokens_per_turn: 1024
 tool_timeout_s: 5.0
 sandbox_uds: /run/rltool/exec.sock
 
 # --- GRPO --------------------------------------------------------------------
-num_generations: 8          # G: group size for the advantage baseline
+num_generations: 16          # G: group size for the advantage baseline
 temperature: 1.0
 beta: 0.0                   # no KL penalty; entropy is monitored instead
 loss_type: dapo             # token-level normalization
 
 # --- optimisation ------------------------------------------------------------
-# 8 x 4 = 32 generations/step at G=8 -> 4 unique prompts per update step.
+# 4 x 64 = 256 generations/step at G=16 -> 16 unique prompts per update step.
 #
-# per_device_train_batch_size is the MICROBATCH for the backward pass: raising it
-# raises peak activation memory. gradient_accumulation_steps raises the generation
-# batch at no extra peak cost. An attempt at 16 x 8 OOM'd at step 21 trying to
-# allocate 18.2 GiB in backward -- the wrong knob for more prompts per step.
+# per_device_train_batch_size is the MICROBATCH for the backward pass and is what
+# sets PEAK activation memory; gradient_accumulation_steps runs more passes
+# sequentially and adds essentially none. So ptbs is the OOM knob and accum is the
+# free one.
+#
+# ptbs 8 -> 4 is the fix for the OOM that killed run 20260719_031952Z at step
+# 64/150 (tried to allocate 15.35 GiB, 5.44 GiB free). The cause was NOT gradual
+# length growth -- mean completion length only moved 203 -> 231 over the run. It
+# was the MAXIMUM in a microbatch: sequences pad to the longest member, and one
+# 2033-token rollout forces all 8 to that length. Halving ptbs halves that peak.
+# max_completion_tokens 2048 -> 1024 bounds the worst case directly; clipped_ratio
+# was only 3% at 2048 with mean length 231, so the cost is small.
+#
+# G 8 -> 16 doubles the group backing each advantage estimate. Measured on the
+# crashed run, P(all G rollouts scoring identically -> zero gradient) falls from
+# 0.0398 to 0.0016 for code and 0.0106 to 0.0001 for math.
+#
+# accum 16 -> 64 is what keeps 16 unique prompts per step while G doubles. At a
+# fixed 128 generations, G=16 would have given only 8 prompts -- undoing the whole
+# reason this config exists. Prompt diversity matters because GRPO's baseline is
+# the within-group mean: at 4 prompts/step the measured frac_reward_zero_std ran
+# 0.25-0.50, at 16 it ran ~0.30 with a much smaller cost per dead group.
+#
+# Cost is time, not memory: ~60s/step against ~31s, so ~2.5h for 150 steps.
 learning_rate: 1.0e-6
-# 8 x 16 = 128 generations/step at G=8 -> 16 unique prompts per update, up from 4.
-#
-# The knob that matters is gradient_accumulation_steps, NOT
-# per_device_train_batch_size. ptbs is the MICROBATCH for the backward pass, so
-# raising it raises peak activation memory; accumulation runs more passes
-# sequentially and adds essentially none. A previous attempt at ptbs=16/accum=8 --
-# the same 128 generations -- OOM'd at step 21 trying to allocate 18.2 GiB in
-# backward. Same effective batch, half the peak.
-#
-# Why more prompts: GRPO's advantage baseline is the within-group mean, and at 4
-# unique prompts/step the measured frac_reward_zero_std ran 0.25-0.50, so 1-2 of
-# the 4 groups routinely contributed no gradient at all. One step hit 1.00 --
-# entirely wasted. Averaging the update over 16 prompts makes a dead group cost
-# 6% of the step rather than 25%.
-per_device_train_batch_size: 8
-gradient_accumulation_steps: 16
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 64
 max_steps: 150
 warmup_steps: 5
 max_grad_norm: 1.0
