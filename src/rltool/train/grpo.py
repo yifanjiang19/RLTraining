@@ -25,7 +25,7 @@ from typing import Any
 
 from rltool.data.prepare import read_parquet
 from rltool.data.schema import Example
-from rltool.rewards.code_reward import grade_code_batch
+from rltool.rewards.code_reward import grade_code_batch, split_tests
 from rltool.rewards.math_reward import grade_math
 from rltool.sandbox.client import SandboxClient
 from rltool.tools.protocol import get_protocol
@@ -48,6 +48,7 @@ def build_reward_funcs(
     protocol,
     sandbox: SandboxClient,
     runner: _AsyncRunner,
+    repair_turns: int = 0,
 ):
     def _examples(rollout_key):
         return [examples_by_prompt[k] for k in rollout_key]
@@ -71,7 +72,12 @@ def build_reward_funcs(
             if example.task_type != "code":
                 continue
             indices.append(i)
-            tasks.append(example.to_code_task())
+            task = example.to_code_task()
+            if repair_turns:
+                # The public subset was shown to the model during the rollout;
+                # rewarding on it would reward memorising what it was just told.
+                _, task = split_tests(task)
+            tasks.append(task)
             codes.append(protocol.extract_answer(text, "code"))
         if indices:
             verdicts = runner.run(grade_code_batch(sandbox, tasks, codes))
@@ -155,8 +161,15 @@ def main() -> None:
     dataset = Dataset.from_dict({"prompt": unique})
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    # Every prompt knob is read from config and recorded in run_config.json.
+    # Previously few_shot and reason_first fell through to their defaults and were
+    # never written down, so the only way to establish which prompt produced a
+    # checkpoint was to parse the saved completions parquet.
     protocol = get_protocol(
-        config.get("protocol", "fenced"), int(config.get("max_tool_calls", 3))
+        config.get("protocol", "fenced"),
+        int(config.get("max_tool_calls", 3)),
+        few_shot=bool(config.get("few_shot", True)),
+        reason_first=bool(config.get("reason_first", False)),
     )
     sandbox = SandboxClient(uds=config.get("sandbox_uds", "/run/rltool/exec.sock"))
     runner = _AsyncRunner()
@@ -204,11 +217,13 @@ def main() -> None:
         max_completion_tokens=int(config.get("max_completion_tokens", 2048)),
         max_tokens_per_turn=int(config.get("max_tokens_per_turn", 1024)),
         tool_timeout_s=float(config.get("tool_timeout_s", 5.0)),
+        max_repair_turns=int(config.get("max_repair_turns", 0)),
     )
 
     trainer = GRPOTrainer(
         model=model_name,
-        reward_funcs=build_reward_funcs(examples_by_prompt, protocol, sandbox, runner),
+        reward_funcs=build_reward_funcs(examples_by_prompt, protocol, sandbox, runner,
+                                        repair_turns=int(config.get('max_repair_turns', 0))),
         args=training_args,
         train_dataset=dataset,
         rollout_func=rollout_func,
@@ -218,6 +233,18 @@ def main() -> None:
     # run_id ties this checkpoint to results/logs/train_<run_id>.log.
     record = dict(config, run_id=run_id,
                   started_at=datetime.now(timezone.utc).isoformat())
+    # Resolved prompt settings, including defaults the config did not name, so a
+    # checkpoint can always be traced to the exact prompt that trained it.
+    record["prompt"] = {
+        "protocol": protocol.name,
+        "few_shot": getattr(protocol, "few_shot", None),
+        "reason_first": getattr(protocol, "reason_first", None),
+        "max_tool_calls": protocol.max_calls,
+        "system_prompt_math": protocol.system_prompt("math"),
+        "system_prompt_code": protocol.system_prompt("code"),
+        "few_shot_turns_math": len(protocol.few_shot_messages("math")),
+        "few_shot_turns_code": len(protocol.few_shot_messages("code")),
+    }
     (Path(output_dir) / "run_config.json").write_text(json.dumps(record, indent=2, default=str))
 
     print(f"==> run {run_id}: {training_args.max_steps} steps, "

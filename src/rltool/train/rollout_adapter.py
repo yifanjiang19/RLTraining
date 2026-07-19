@@ -107,6 +107,7 @@ def build_rollout_func(
     max_completion_tokens: int = 2048,
     max_tokens_per_turn: int = 1024,
     tool_timeout_s: float = 5.0,
+    max_repair_turns: int = 0,
 ):
     """Return a `rollout_func` closure for GRPOTrainer."""
 
@@ -123,6 +124,7 @@ def build_rollout_func(
             max_completion_tokens=max_completion_tokens,
             max_tokens_per_turn=max_tokens_per_turn,
             tool_timeout_s=tool_timeout_s,
+            max_repair_turns=max_repair_turns,
         )
 
         # Do NOT expand by num_generations here. GRPOTrainer's train sampler
@@ -148,7 +150,13 @@ def build_rollout_func(
             )
             keys.append(text)
 
-        rollouts = engine.generate(prompt_ids, temperature=trainer.args.temperature)
+        code_tasks = [
+            examples_by_prompt[k].to_code_task()
+            if examples_by_prompt[k].task_type == 'code' else None
+            for k in keys
+        ]
+        rollouts = engine.generate(prompt_ids, temperature=trainer.args.temperature,
+                                   code_tasks=code_tasks)
 
         # Fail loudly and locally if this invariant ever breaks again, rather than
         # letting it resurface as an async CUDA assert with a useless stack.
