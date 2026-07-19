@@ -1,276 +1,158 @@
-# RL for Tool-Augmented Math & Coding
+# RL for tool-augmented math and coding
 
-Train `Qwen2.5-1.5B-Instruct` with GRPO to solve math and coding problems by
-calling a sandboxed Python interpreter, rewarded on verifiable outcomes
-(symbolic/numeric match for math, hidden unit tests for code).
+GRPO on `Qwen2.5-1.5B-Instruct` with a sandboxed Python interpreter, rewarded on
+verifiable outcomes — symbolic match for math, hidden unit tests for code.
+Evaluated on GSM8K, MATH-500, HumanEval and MBPP.
 
-Design rationale for every choice lives in [`PLAN.md`](PLAN.md); the exact prompt
-text for each experimental setting is in [`PROMPTS.md`](PROMPTS.md); results and
-analysis in [`WRITEUP.md`](WRITEUP.md); engineering lessons in
-[`LEARNING.md`](LEARNING.md).
+Design rationale, results, prompts and the full experiment log are in
+[`NOTE/`](NOTE/). Start with [`NOTE/WRITEUP.md`](NOTE/WRITEUP.md) for results and
+[`NOTE/LEARNING.md`](NOTE/LEARNING.md) for the engineering lessons.
 
 ---
 
-## Quick start
+## 1. Environment setup
+
+One command: installs miniforge if absent, creates the `rltool` conda env,
+installs the sandbox service to `/opt/rltool`, and downloads the base model.
 
 ```bash
-bash scripts/00_setup.sh          # conda envs, sandbox install, model download
-bash scripts/01_prepare_data.sh   # build + decontaminate train/eval parquet
-bash scripts/02_eval_base.sh      # baseline (also the "is the tool loop alive?" gate)
-bash scripts/03_train_grpo.sh     # THE MAIN RUN
-bash scripts/04_eval_trained.sh   # post-training eval, identical harness
-bash scripts/05_compare.sh        # paired before/after with significance tests
+bash scripts/00_setup.sh
 ```
 
-**Main run, exact command:**
+Then **before every command below**:
 
 ```bash
-python -m rltool.train.grpo --config configs/grpo_1.5b.yaml
+source env/activate.sh
 ```
 
-Seeded from `configs/grpo_1.5b.yaml` (`seed: 0`).
+Sourcing matters. It puts the env's `bin` on `PATH`, not just its `python` —
+vLLM's flashinfer backend shells out to `ninja` at startup, so invoking the
+interpreter by absolute path makes engine init die with a bare
+`Engine core initialization failed` whose real cause appears only in a child
+process's log.
 
-### Requirements
+The sandbox runs as a systemd transient unit and needs **passwordless sudo**.
+Start it before any training or evaluation:
 
-- 1× H200 (or any ≥48 GB GPU)
-- **passwordless sudo** — the sandbox is a systemd transient unit.
-  `scripts/run_sandbox.sh` fails with a clear message if `sudo -n` does not work.
-- Linux with systemd (verified on systemd 255)
-
----
-
-## Architecture
-
-```
-                 ┌──────────────────────────────────────┐
-   train ───────▶│  GRPOTrainer (TRL)                   │
-                 │    colocated vLLM, weight sync       │
-                 └───────────────┬──────────────────────┘
-                                 │ rollout_func   ← only TRL-coupled file
-                 ┌───────────────▼──────────────────────┐
-                 │  ToolRolloutEngine                   │
-                 │    multi-turn loop + token mask      │
-                 └───────────────┬──────────────────────┘
-                                 │ UNIX domain socket
-                 ┌───────────────▼──────────────────────┐
-                 │  sandbox service                     │
-                 │    systemd: PrivateNetwork,          │
-                 │    ProtectHome, ProtectSystem,       │
-                 │    DynamicUser + per-exec rlimits    │
-                 └──────────────────────────────────────┘
+```bash
+bash scripts/run_sandbox.sh
 ```
 
-Only `src/rltool/train/rollout_adapter.py` imports TRL. The sandbox, tool
-protocol, rewards, data pipeline and eval harness are framework-independent and
-testable without a GPU.
+Verify:
 
----
-
-## The tool
-
-### Call format
-
-The model signals a call with a fenced block; generation stops at `</python>`,
-the code runs, the result is appended, generation resumes:
-
-```
-<python>
-import sympy as sp
-print(sp.solve('x**2 - 4'))
-</python>
-```
-→
-```
-<result>
-[-2, 2]
-</result>
+```bash
+pytest tests/ -q
+curl -s --unix-socket /run/rltool/exec.sock http://localhost/health
 ```
 
-Final answers: `\boxed{...}` for math, `<solution>...</solution>` for code.
+## 2. Data
 
-Both this and Qwen's native JSON `<tool_call>` format are implemented
-(`src/rltool/tools/protocol.py`). The fenced form avoids JSON-escaping multi-line
-Python, a known failure mode for small models; the JSON form is what the chat
-template was trained on. Which wins is measured, not assumed — see
-**Known issues** below, where the current measurement is unfavourable to both.
+Downloads every source, applies the difficulty prefilters, and decontaminates
+the training set against all four evaluation sets. Writes `data/train.parquet`
+and `data/eval/*.parquet`; composition and drop counts go to `data/stats.json`.
 
-Limits: 3 calls per rollout, 5 s each, results truncated to 1500 chars.
+```bash
+bash scripts/01_prepare_data.sh
+```
 
-### Token masking
+Options that matter:
 
-`completion_mask` is 1 for model-generated tokens, 0 for sandbox output. Tool
-results are observations, not actions — training on them teaches the model to
-predict sandbox output, and it fails silently. TRL consumes this through the
-`env_mask` key, which `GRPOTrainer` folds into the loss mask
-(`loss_mask = completion_mask * tool_mask`).
+```bash
+# exact source mix; downsamples to hit the ratios, capped by the scarcest source
+bash scripts/01_prepare_data.sh \
+  --source-ratios "gsm8k=0.25,math=0.35,kodcode=0.25,mbpp=0.05,deepscaler=0.10"
 
-Guarded by `tests/test_loss_mask.py`, which decodes both mask partitions and
-asserts *by content* that no tool output reaches the trained tokens.
+# KodCode band on gpt_pass_percentage (default 0.999 1.0 keeps only pass-rate 1.0)
+bash scripts/01_prepare_data.sh --kodcode-band 0.15 0.95
 
-### Sandbox
+# substitute a pre-screened source for its loader
+bash scripts/01_prepare_data.sh \
+  --source-parquet deepscaler=data/solvable_deepscaler.parquet
+```
 
-| Layer | Mechanism | Covers |
-|---|---|---|
-| Outer | systemd transient unit | network, filesystem, credentials, uid |
-| Inner | fork + rlimits per execution | CPU, memory, fds, procs, wall clock |
+To screen a source down to problems the base model can already sometimes solve —
+GRPO gets no gradient from a group where every rollout fails:
 
-`PrivateNetwork=yes` gives the service no network interfaces at all, so the
-trainer reaches it over a **filesystem UNIX socket** rather than TCP.
+```bash
+python -m rltool.data.filter_solvable \
+  --data data/pool_deepscaler.parquet --source deepscaler \
+  --samples 4 --target 1000 --out data/solvable_deepscaler.parquet
+```
 
-`tests/test_sandbox_security.py` (17 tests) runs against the live service: fork
-bombs, infinite loops, 64 GB allocations, socket opens, DNS, writes to `/etc` and
-`/usr`, `/home` visibility, credential leakage, and cross-execution isolation all
-fail closed.
+## 3. Training
 
----
+```bash
+bash scripts/03_train_grpo.sh --config configs/grpo_1.5b_bigbatch.yaml
+```
 
-## Reward
+Resume from a checkpoint — restores optimizer moments, LR schedule and RNG, not
+just the weights:
 
-**Math** — `math_verify` (sympy) with a normalized-string fallback. Both verdicts
-are kept so verifier disagreement is trackable during training.
+```bash
+bash scripts/03_train_grpo.sh \
+  --config configs/grpo_1.5b_bigbatch.yaml \
+  --resume-from results/grpo_<run_id>/checkpoint-70
+```
 
-**Code** — hidden unit tests run in the sandbox. The harness is in-memory: model
-code is `exec`'d into a module registered as `solution`, never written to disk, so
-there is no file to inspect or rewrite between definition and grading. One harness
-covers three test shapes:
-
-| Source | Shape |
+| config | what it changes |
 |---|---|
-| KodCode | pytest, `from solution import fn` |
-| MBPP | bare `assert` statements |
-| HumanEval | `check(candidate)` |
+| `grpo_1.5b.yaml` | 4 prompts/step, the original small-batch run |
+| `grpo_1.5b_bigbatch.yaml` | 16 prompts/step, G=16 — the default |
+| `grpo_1.5b_bigbatch_evalplus.yaml` | EvalPlus-style code prompt |
+| `grpo_1.5b_bigbatch_evalplus_newdata.yaml` | same, on the filtered-DeepScaleR set |
+| `grpo_1.5b_bigbatch_perdomain.yaml` | adaptive math prompt + no-tool code prompt |
+| `grpo_1.5b_bigbatch_rules.yaml` | rules-only ablation, no demonstrations |
+| `grpo_1.5b_bigbatch_norepair.yaml` | repair loop disabled |
+| `grpo_coder1.5b_bigbatch_perdomain.yaml` | per-domain, on Qwen2.5-Coder-1.5B-Instruct |
 
-Binary scoring — all tests pass, or zero. Partial credit rewards special-casing
-the easy tests.
+Checkpoints go to `results/grpo_<UTC timestamp>/`, logs to
+`results/logs/train_<UTC timestamp>.log` with `train_latest.log` symlinked to the
+newest.
 
-**The model never sees the tests**; only the function signature. RL rewards
-whatever passes, so visible asserts make hardcoding the optimization target — and
-MBPP scores against the same asserts it would show, so a hardcoding policy would
-score well while being unable to code. `tests/test_rewards.py` covers forged
-verdicts (stdout and raw `os.write`), early `sys.exit`, partial passes, and memory
-exhaustion.
-
----
-
-## Data
-
-All sources come from the take-home's own suggestion lists.
-
-| Split | Source | Rows |
-|---|---|---|
-| math train | GSM8K train + MATH train | 7,473 + 11,998 |
-| code train | KodCode-Light-RL-10K + MBPP `full/train` | 10,000 + 374 |
-| math eval | GSM8K test + MATH-500 | 1,319 + 500 |
-| code eval | HumanEval + MBPP `full/test` | 164 + 500 |
-
-After metadata prefilter and decontamination: **19,129 training examples**
-(`data/stats.json`).
-
-Decontamination (exact + 8-gram containment against all four eval sets) dropped
-**108 examples**, including 105 8-gram overlaps between MATH train and MATH-500.
-The mirror's 12,000/500 split does *not* guarantee cleanliness; assuming it would
-have been wrong.
-
-MBPP splits verified exhaustively (all 974 `full` + 427 `sanitized` ids pulled):
-`full` is contiguous — prompt 1–10, test 11–510, validation 511–600, train
-601–974 — and all splits are disjoint.
-
----
-
-## Evaluation
-
-One harness serves the base model, the trained model, and both arms of the 2×2
-(tool / no-tool). A second code path is how train/eval drift gets in.
-
-Reported as a **paired** comparison, not two independent accuracies:
-
-- **McNemar's exact test** on discordant pairs
-- **paired bootstrap** CI on the delta itself
-- **Wilson** intervals on each accuracy
-
-HumanEval is n=164, where +3 points is five problems and inside noise.
-`05_compare.sh` prints each benchmark's minimum detectable effect so
-over-claiming is visible rather than implicit.
-
----
-
-## Known issues
-
-**The base model does not use the tool.** Measured at n=100, zero-shot,
-temperature 0 (`results/tables/preflight_protocol_ab.md`):
-
-| protocol | benchmark | accuracy | answer rate | mean tool calls |
-|---|---|---|---|---|
-| fenced | GSM8K | 39.0% [30.0, 48.8] | 53% | 0.12 |
-| fenced | HumanEval | 40.0% [30.9, 49.8] | 100% | 0.00 |
-| json | GSM8K | 11.0% [6.3, 18.6] | 17% | 0.18 |
-
-No-tool control: GSM8K 44%, HumanEval 76%.
-
-Three things follow. **Fenced beats JSON decisively** — the JSON arm's answer rate
-collapses to 17% as the model burns output on malformed tool-call JSON, the
-escaping failure the fenced format exists to avoid. **Neither bootstraps tool
-use** — only 6/100 GSM8K rollouts called the tool at all, and 41/100 produced
-neither a call nor an extractable answer. **The tool prompt costs accuracy** —
-HumanEval 40% with it vs 76% without; the instructions displace the model's normal
-answer format instead of adding a capability.
-
-This is the gate in `PLAN.md` §8 firing as designed: if the base policy never
-emits a tool call, GRPO has almost no signal to amplify, because nearly every
-rollout in a group looks alike. It must be resolved before the main run.
-Candidates, cheapest first:
-
-1. Few-shot demonstrations in the system prompt (currently zero-shot), and a
-   shorter rule list — the current prompt is long enough to crowd out the answer.
-2. ~~The JSON protocol~~ — measured and rejected, see the table above.
-3. Rejection-sampling SFT warmup: sample the base model, keep trajectories with
-   valid tool use *and* a correct answer, briefly SFT, then start GRPO.
-
-The A/B between (1) and (2) is a `run_eval` invocation per protocol; option (3) is
-described in `PLAN.md` §11 and is not yet implemented.
-
----
-
-## Layout
-
-```
-src/rltool/
-  sandbox/     runner.py (rlimits) · service.py (UDS) · client.py
-  tools/       protocol.py (call format) · loop.py (multi-turn + mask) · chat.py
-  rewards/     math_reward.py · code_reward.py
-  data/        sources.py · decontaminate.py · prepare.py · schema.py
-  eval/        harness.py · run_eval.py · compare.py · stats.py
-  train/       rollout_adapter.py (only TRL import) · grpo.py
-scripts/       00_setup … 05_compare, install_sandbox.sh, run_sandbox.sh
-tests/         sandbox security · loss mask · protocol · rewards · stats · chat
-configs/       grpo_1.5b.yaml
-```
-
-## Tests
+Plot the curves — reward by domain, zero-advantage fraction, completion length,
+entropy, gradient norm, importance-sampling ratio:
 
 ```bash
-bash scripts/run_sandbox.sh          # security tests need the live service
-pytest tests/ -q                     # 125 tests
+python -m rltool.eval.plot_curves \
+  --log results/logs/train_latest.log --out results/curves/training.png
 ```
 
----
+## 4. Evaluation
 
-## Environment
+```bash
+python -m rltool.eval.run_eval \
+  --model results/grpo_<run_id>/checkpoint-80 \
+  --benchmarks gsm8k,math500,humaneval,mbpp \
+  --arms both \
+  --out results/eval.json
+```
 
-conda, not Docker — `PLAN.md` §4 covers the reasoning and what it gives up. The
-PDF recommends Docker for dependency install time rather than isolation; conda
-with prebuilt wheels addresses the former (nothing compiles) and systemd the
-latter. `env/requirements.lock.txt` pins exact versions.
+`--arms both` runs the tool and no-tool arms through one harness, which is what
+separates "RL taught it to use the tool" from "the tool alone helped".
 
-Verified with torch 2.11.0+cu130 · vllm 0.25.1 · trl 1.8.0 · transformers 5.14.1 ·
-math-verify 0.9.0.
+| flag | effect |
+|---|---|
+| `--evalplus-prompt` | code prompt carries the first assert, as published MBPP numbers do |
+| `--adaptive-tool` | math only: call Python when the arithmetic warrants it |
+| `--code-no-tool` | code only: no-tool system prompt, engine budget intact |
+| `--no-few-shot` | rules-only, no demonstration turns |
+| `--repair-turns N` | run the public test after a solution and let the model revise |
+| `--dump-rollouts DIR` | write every trajectory with its verdict |
+| `--benchmarks gsm_hard` | GSM8K with large numbers — the tool is load-bearing there |
 
-Two traps worth knowing:
+Every result carries a **strict and a lenient** score from the same generation
+pass. Strict requires the answer in the requested wrapper; lenient salvages an
+answer stated in prose. Report both — the gap is the formatting effect, and it
+reached 28 points on GSM8K for the base model.
 
-- **Do not `pip install flash-attn`** — it builds from source and can take hours.
-  vLLM bundles its own attention kernels.
-- **Always `source env/activate.sh`.** vLLM's flashinfer backend shells out to
-  `ninja` at startup, so the env's `bin` must be on `PATH`, not just its `python`.
-  Invoking the interpreter by absolute path fails with an opaque
-  "Engine core initialization failed" whose real cause appears only in the child
-  process's log.
+Paired comparison with significance tests:
+
+```bash
+bash scripts/05_compare.sh
+```
+
+Read the actual trajectories before trusting any aggregate:
+
+```bash
+python -m rltool.eval.show_rollouts --task code --step 200
+```

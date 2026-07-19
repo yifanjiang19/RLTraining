@@ -1,0 +1,588 @@
+<title>What the metrics hid — GRPO on a 1.5B model</title>
+
+<style>
+  :root {
+    --paper:      #f2f2ec;
+    --surface:    #fbfbf7;
+    --ink:        #16191d;
+    --ink-soft:   #4a5058;
+    --ink-faint:  #767c83;
+    --rule:       #d3d5cc;
+    --rule-soft:  #e4e5de;
+    --plot:       #24557f;
+    --correct:    #9e3b30;
+    --verified:   #2c6b62;
+    --grid:       rgba(36, 85, 127, .07);
+
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+    --measure: 68ch;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper:     #12151a;
+      --surface:   #191d23;
+      --ink:       #dfe2dd;
+      --ink-soft:  #a2a9b0;
+      --ink-faint: #79808a;
+      --rule:      #2b3138;
+      --rule-soft: #22272d;
+      --plot:      #78b0e0;
+      --correct:   #e08b7f;
+      --verified:  #6fbfae;
+      --grid:      rgba(120, 176, 224, .07);
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper:     #12151a;
+    --surface:   #191d23;
+    --ink:       #dfe2dd;
+    --ink-soft:  #a2a9b0;
+    --ink-faint: #79808a;
+    --rule:      #2b3138;
+    --rule-soft: #22272d;
+    --plot:      #78b0e0;
+    --correct:   #e08b7f;
+    --verified:  #6fbfae;
+    --grid:      rgba(120, 176, 224, .07);
+  }
+  :root[data-theme="light"] {
+    --paper:     #f2f2ec;
+    --surface:   #fbfbf7;
+    --ink:       #16191d;
+    --ink-soft:  #4a5058;
+    --ink-faint: #767c83;
+    --rule:      #d3d5cc;
+    --rule-soft: #e4e5de;
+    --plot:      #24557f;
+    --correct:   #9e3b30;
+    --verified:  #2c6b62;
+    --grid:      rgba(36, 85, 127, .07);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background:
+      linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 100% 28px,
+      var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 17px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: var(--measure);
+    margin: 0 auto;
+    padding: 0 24px 120px;
+  }
+
+  /* ---------- masthead ---------- */
+
+  header.masthead {
+    padding: 88px 0 40px;
+    border-bottom: 2px solid var(--ink);
+    margin-bottom: 44px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: .13em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    margin: 0 0 22px;
+  }
+  h1 {
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: clamp(2.4rem, 6.5vw, 3.7rem);
+    line-height: 1.06;
+    letter-spacing: -.018em;
+    margin: 0 0 22px;
+    text-wrap: balance;
+  }
+  .standfirst {
+    font-family: var(--serif);
+    font-size: 1.24rem;
+    line-height: 1.5;
+    color: var(--ink-soft);
+    margin: 0;
+    max-width: 54ch;
+    text-wrap: pretty;
+  }
+  .byline {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink-faint);
+    margin-top: 30px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+  }
+
+  /* ---------- structure ---------- */
+
+  section { margin: 0 0 68px; }
+
+  h2 {
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: 1.72rem;
+    line-height: 1.2;
+    letter-spacing: -.01em;
+    margin: 0 0 6px;
+    text-wrap: balance;
+  }
+  .section-rule {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 10px;
+    margin-bottom: 26px;
+  }
+  .section-rule h2 { flex: 1; margin: 0; }
+  .section-no {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-faint);
+    letter-spacing: .1em;
+  }
+
+  h3 {
+    font-family: var(--sans);
+    font-size: 1.02rem;
+    font-weight: 640;
+    letter-spacing: -.005em;
+    margin: 34px 0 10px;
+    text-wrap: balance;
+  }
+
+  p { margin: 0 0 17px; text-wrap: pretty; }
+  a { color: var(--plot); }
+
+  strong { font-weight: 640; }
+  code {
+    font-family: var(--mono);
+    font-size: .87em;
+    background: var(--surface);
+    border: 1px solid var(--rule-soft);
+    border-radius: 3px;
+    padding: .08em .34em;
+  }
+
+  /* ---------- data tables ---------- */
+
+  .scroll {
+    overflow-x: auto;
+    margin: 24px 0;
+    border-top: 1.5px solid var(--ink);
+    border-bottom: 1.5px solid var(--ink);
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    text-align: right;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--rule-soft);
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child {
+    text-align: left;
+    font-family: var(--sans);
+    font-size: 14px;
+    white-space: normal;
+  }
+  thead th {
+    font-family: var(--sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    border-bottom: 1px solid var(--rule);
+    padding-top: 12px;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.best { color: var(--plot); font-weight: 600; }
+  td.bad  { color: var(--correct); font-weight: 600; }
+  caption {
+    caption-side: bottom;
+    text-align: left;
+    font-family: var(--sans);
+    font-size: 13px;
+    color: var(--ink-faint);
+    padding: 12px 2px 0;
+    line-height: 1.5;
+  }
+
+  /* ---------- correction blocks ---------- */
+
+  .correction {
+    border-left: 3px solid var(--correct);
+    background: var(--surface);
+    padding: 18px 20px;
+    margin: 24px 0;
+  }
+  .correction .label {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    color: var(--correct);
+    display: block;
+    margin-bottom: 9px;
+  }
+  .correction .claimed {
+    text-decoration: line-through;
+    text-decoration-color: var(--correct);
+    text-decoration-thickness: 1.5px;
+    color: var(--ink-faint);
+  }
+  .correction p:last-child { margin-bottom: 0; }
+
+  .finding {
+    border-left: 3px solid var(--verified);
+    background: var(--surface);
+    padding: 18px 20px;
+    margin: 24px 0;
+  }
+  .finding .label {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    color: var(--verified);
+    display: block;
+    margin-bottom: 9px;
+  }
+  .finding p:last-child { margin-bottom: 0; }
+
+  /* ---------- lesson list ---------- */
+
+  ol.lessons { list-style: none; padding: 0; margin: 0; counter-reset: lesson; }
+  ol.lessons > li {
+    counter-increment: lesson;
+    display: grid;
+    grid-template-columns: 3.4rem 1fr;
+    gap: 4px 16px;
+    padding: 20px 0;
+    border-bottom: 1px solid var(--rule-soft);
+  }
+  ol.lessons > li::before {
+    content: "L" counter(lesson);
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-faint);
+    padding-top: 4px;
+    letter-spacing: .04em;
+  }
+  ol.lessons .head {
+    font-weight: 640;
+    font-size: 1rem;
+    text-wrap: balance;
+  }
+  ol.lessons .body {
+    grid-column: 2;
+    color: var(--ink-soft);
+    font-size: .96rem;
+    margin: 6px 0 0;
+  }
+  ol.lessons .body :last-child { margin-bottom: 0; }
+
+  /* ---------- pull stat ---------- */
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 1px;
+    background: var(--rule);
+    border: 1px solid var(--rule);
+    margin: 28px 0;
+  }
+  .stat { background: var(--paper); padding: 18px 16px; }
+  .stat .n {
+    font-family: var(--mono);
+    font-size: 1.72rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--plot);
+    line-height: 1;
+    display: block;
+  }
+  .stat .k {
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    display: block;
+    margin-top: 8px;
+    line-height: 1.4;
+  }
+
+  footer {
+    border-top: 2px solid var(--ink);
+    padding-top: 22px;
+    font-size: 14px;
+    color: var(--ink-faint);
+  }
+  footer p { margin-bottom: 9px; }
+
+  @media (max-width: 560px) {
+    body { font-size: 16px; }
+    ol.lessons > li { grid-template-columns: 2.6rem 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+  :focus-visible { outline: 2px solid var(--plot); outline-offset: 2px; }
+</style>
+
+<div class="wrap">
+
+<header class="masthead">
+  <p class="eyebrow">Training log · Qwen2.5-1.5B-Instruct · GRPO with a sandboxed Python tool</p>
+  <h1>What the metrics hid</h1>
+  <p class="standfirst">Every significant finding in this project that turned out to be wrong looked fine in the aggregate curves. Each one was caught by reading raw model output — and several were caught only after being reported as results.</p>
+  <div class="byline">
+    <span>1× H200</span>
+    <span>GSM8K · MATH-500 · HumanEval · MBPP</span>
+    <span>~40 training runs</span>
+  </div>
+</header>
+
+<section>
+  <div class="section-rule"><span class="section-no">01</span><h2>Where it ended up</h2></div>
+
+  <p>All numbers below use one evaluation path — same prompt construction, same answer extraction, same grading — because the alternative is measuring the harness instead of the model. Strict scoring requires the answer in the requested wrapper; lenient salvages an answer stated in prose.</p>
+
+  <div class="scroll">
+    <table>
+      <caption>Strict accuracy, tool arm, EvalPlus-style prompt, greedy decoding. “Best trained” is the strongest checkpoint per benchmark across all runs; no single checkpoint holds all four.</caption>
+      <thead>
+        <tr><th>Model</th><th>GSM8K</th><th>MATH-500</th><th>HumanEval</th><th>MBPP</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Base, tool prompt</td><td>26.8</td><td>31.8</td><td>44.5</td><td>32.8</td></tr>
+        <tr><td>Base, lenient scoring</td><td>55.4</td><td>39.4</td><td>51.8</td><td>42.8</td></tr>
+        <tr><td>Best trained checkpoint</td><td class="best">75.8</td><td class="best">57.0</td><td>56.1</td><td>47.6</td></tr>
+        <tr><td>Qwen2.5-<em>Coder</em>-1.5B, untrained</td><td>65.7</td><td>40.6</td><td class="best">69.5</td><td class="best">53.4</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Two readings of the same table. Against the base model's strict score, training gained <strong>+49 points on GSM8K</strong>. Against its lenient score — which strips out the formatting penalty — the honest gain is <strong>+20</strong>. Both are real; the second is what the model actually learned about mathematics rather than about output format.</p>
+
+  <div class="correction">
+    <span class="label">Corrected mid-project</span>
+    <p><span class="claimed">GRPO improved tool-augmented math by +42.7 points on GSM8K.</span></p>
+    <p>The strict extractor required <code>\boxed{}</code>. The base model frequently solved the problem and then stated the answer in prose, scoring zero. Of its GSM8K failures in the tool arm, <strong>25 of 33 were correct answers in the wrong format</strong>. The headline was measuring format compliance, not capability.</p>
+  </div>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">02</span><h2>The tool got less useful the more the model learned</h2></div>
+
+  <p>The project's premise is a model that solves problems by calling a sandboxed interpreter. Tool-call rate went the other way, monotonically, at every checkpoint — while accuracy rose.</p>
+
+  <div class="scroll">
+    <table>
+      <caption>Mean tool calls per rollout. The model was never instructed to stop; it learned to.</caption>
+      <thead>
+        <tr><th>Checkpoint</th><th>GSM8K</th><th>MATH-500</th><th>HumanEval</th><th>MBPP</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>base</td><td>0.99</td><td>0.67</td><td>0.96</td><td>1.00</td></tr>
+        <tr><td>step 40</td><td>0.82</td><td>0.35</td><td>0.98</td><td>1.00</td></tr>
+        <tr><td>step 70</td><td>0.35</td><td>0.13</td><td>0.93</td><td>1.00</td></tr>
+        <tr><td>step 150</td><td class="bad">0.00</td><td class="bad">0.00</td><td class="bad">0.01</td><td>1.00</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>The best GSM8K score in the project, 75.8, comes from a checkpoint that touches the sandbox on essentially <em>no</em> math rollouts. The reward pays for correct answers, not for tool calls, and GSM8K arithmetic is within a 1.5B model's reach — so the policy correctly learned the tool was optional and dropped it.</p>
+
+  <p>That is a defensible policy and an uncomfortable result: it is not the behaviour the project set out to produce. A prompt that gates tool use on arithmetic complexity was written to state that policy up front. On the base model it produced the only partial gate any prompt has managed — 0.56 calls per rollout, against 0.99 for unconditional prompting and 0.04 for rules-only.</p>
+
+  <div class="finding">
+    <span class="label">Measured</span>
+    <p>But the gate does not track difficulty. Cross-tabulating tool use against correctness on GSM8K: rollouts that called the tool scored <strong>51.3%</strong>, those that did not scored <strong>49.8%</strong>. The model is splitting problems roughly at random with respect to whether the tool would help.</p>
+  </div>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">03</span><h2>Four silent bugs, each worth more than any hyperparameter</h2></div>
+
+  <p>None of these produced an error. All were found by reading rollouts or by a metric that existed specifically to catch silence.</p>
+
+  <div class="stats">
+    <div class="stat"><span class="n">4.3%</span><span class="k">HumanEval score on 23 problems whose prompts carry imports — before restoring them. 60.9% without the tool.</span></div>
+    <div class="stat"><span class="n">1e-4</span><span class="k">Importance-sampling ratio while rollout logprobs silently defaulted to zero. Should be ≈1.0.</span></div>
+    <div class="stat"><span class="n">392</span><span class="k">Training tasks whose own tests imported a package the sandbox lacked. Every rollout scored zero.</span></div>
+    <div class="stat"><span class="n">0</span><span class="k">Information in an assertion failure message, for months. Bare <code>AssertionError:</code>, empty.</span></div>
+  </div>
+
+  <h3>Imports the task gave, then took away</h3>
+  <p>HumanEval hands the model a partial file: <code>from typing import List</code> sits above the signature. The model copies the signature into its tool call and leaves the import behind; the sandbox executes each block standalone and dies with <code>NameError</code>. On the 23 affected problems the tool arm scored 4.3% against 60.9% without the tool. The fix restores what the <em>task</em> supplied, never what the model should have written itself — MBPP supplies no imports, so nothing is prepended there.</p>
+
+  <h3>A correction metric that was itself broken</h3>
+  <p>The trainer applies an importance-sampling correction between the vLLM sampler and the training backend. Both should assign the same logprob to the same tokens, so the ratio should be 1.0. It read 1e-4 — the rollout logprobs were never propagated and had defaulted to zeros, silently scaling the gradient by garbage. The only symptom was that one number.</p>
+
+  <h3>Assertion messages with nothing in them</h3>
+  <p>Tests execute directly rather than under pytest, so there is no assertion rewriting, and a bare <code>assert x == y</code> raises <code>AssertionError</code> with an <em>empty</em> string. The repair loop fed the model "0/1 public tests passed. AssertionError:" — no failing input, no expected value.</p>
+
+  <div class="correction">
+    <span class="label">Conclusion narrowed after the fix</span>
+    <p><span class="claimed">The model cannot debug its own code from a failing test.</span></p>
+    <p>It could not debug from <em>that</em> feedback, because there was nothing in it — consistent with the only recoveries coming from crash cases, where the message was real. After adding the failing statement and both operand values, recovery moved from 3.2% to 3.8%. So the capability limit is real too. Both halves needed stating.</p>
+  </div>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">04</span><h2>The repair loop is a net negative</h2></div>
+
+  <p>After a solution is committed, one public test runs and the result is fed back so the model can revise. The graded tests stay hidden. It was built carefully and it does not work.</p>
+
+  <div class="scroll">
+    <table>
+      <caption>Repair turns actually consumed, and whether the rollout eventually passed. Checkpoint-70, HumanEval and MBPP pooled.</caption>
+      <thead>
+        <tr><th>Repair turns used</th><th>Rollouts</th><th>Passed</th><th>Rate</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>0 — passed immediately</td><td>1,471</td><td>968</td><td>65.8%</td></tr>
+        <tr><td>1</td><td>57</td><td>27</td><td>47.4%</td></tr>
+        <tr><td>2</td><td>78</td><td>3</td><td>3.8%</td></tr>
+        <tr><td>3 — budget exhausted</td><td>632</td><td class="bad">0</td><td class="bad">0.0%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><strong>632 rollouts used every repair turn and not one passed.</strong> Across all depths, recovery was 5 of 257 failures. Turns beyond the first cost roughly 27% of step time and recovered nothing.</p>
+
+  <div class="finding">
+    <span class="label">The cleanest measurement in the project</span>
+    <p>Enabling repair at evaluation time, on <em>identical weights</em>, cost HumanEval <strong>4.3 points</strong> (55.5 → 51.2) and bought 0.8 on MBPP. Of 7 rollouts that genuinely revised, 5 had <em>already passed</em> the public test, 4 turned a correct solution into a wrong one, and none improved. One replied to "1/1 public tests passed" with an empty solution block.</p>
+  </div>
+
+  <p>The loop now stops the moment a public test passes. Asking a model to reconsider work that was already correct is a reliable way to lose points.</p>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">05</span><h2>Data quality beat every other lever</h2></div>
+
+  <p>Adding 40k competition math problems looked like an obvious upgrade. Measuring per-source pass rates showed what it actually did.</p>
+
+  <div class="scroll">
+    <table>
+      <caption>Fraction of rollouts earning reward &gt; 0, by source, measured from saved completions. GRPO's advantage is the spread <em>within</em> a group of G rollouts on one prompt — a group where all G fail contributes exactly zero gradient.</caption>
+      <thead>
+        <tr><th>Source</th><th>Rollouts</th><th>Pass rate</th><th>P(all 8 fail)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>KodCode</td><td>2,576</td><td>54.0%</td><td>0.3%</td></tr>
+        <tr><td>MBPP</td><td>384</td><td>44.3%</td><td>1.0%</td></tr>
+        <tr><td>GSM8K</td><td>848</td><td>26.4%</td><td>8.0%</td></tr>
+        <tr><td>MATH</td><td>712</td><td>22.1%</td><td>13.5%</td></tr>
+        <tr><td>DeepScaleR</td><td>1,368</td><td class="bad">5.2%</td><td class="bad">65%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>DeepScaleR was 23% of all rollouts and two thirds of its groups were dead — generated, executed, graded, and then contributing nothing. Roughly <strong>15% of total compute</strong> was being spent on gradient that could not exist.</p>
+
+  <p>Screening it against the base model — four samples per problem, keep anything solved at least once — took 56,000 rollouts and lifted the surviving set from 5.2% to <strong>45.0%</strong> pass rate. Wasted groups fell from 65% to under 1%.</p>
+
+  <div class="correction">
+    <span class="label">Prediction missed by 2.6×</span>
+    <p><span class="claimed">At a 5.2% per-rollout pass rate, four samples should keep ~19.2% of problems.</span></p>
+    <p>The real keep rate was <strong>7.4%</strong>, stable across fourteen chunks. Samples on the same problem are strongly correlated — a hard problem fails all four times. The pass rate was concentrated in a minority the model can reliably do, not spread thinly across many.</p>
+  </div>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">06</span><h2>An off-the-shelf model of the same size beats the trained one on code</h2></div>
+
+  <p>Qwen2.5-Coder-1.5B-Instruct, evaluated through the identical harness with no training, no tool, and no repair, scores <strong>HumanEval 69.5</strong> and <strong>MBPP 53.4</strong> — against 56.1 and 47.6 for the best trained checkpoint.</p>
+
+  <p>Every code gain this project produced sits below what swapping the base model gives for free. The math results stand: GSM8K 75.8 and MATH-500 57.0 are large, and the coder variant is materially weaker at math (MATH-500 40.6).</p>
+
+  <div class="finding">
+    <span class="label">Replicated on three independent models</span>
+    <p>Offering the tool <em>costs</em> code accuracy. Base model 59.8 → 44.5 on HumanEval. Trained checkpoint 57.3 → 55.5. Coder model <strong>69.5 → 44.5</strong>. Three models, same direction, largest penalty on the strongest coder. The tool prompt spends tokens on calls the model uses badly and displaces the answer format.</p>
+  </div>
+
+  <p>A separate check: the coder model emits <code>&lt;solution&gt;</code> tags in <strong>0 of 664</strong> code rollouts under the no-tool prompt, despite being asked to. Its 69.5 rests entirely on the extractor's markdown-fence fallback. The score measures its coding ability, not its instruction-following.</p>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">07</span><h2>Lessons that generalize</h2></div>
+
+  <ol class="lessons">
+    <li>
+      <span class="head">Aggregate curves cannot distinguish a capability gain from a formatting gain</span>
+      <div class="body"><p>Report strict and lenient side by side from the same generation pass. The gap is the format effect, and it was 28 points on GSM8K.</p></div>
+    </li>
+    <li>
+      <span class="head">In RL, the dangerous bugs produce plausible curves</span>
+      <div class="body"><p>Zeroed logprobs, a broken loss mask, and unsolvable tasks all yield reward curves that look like slow learning. Instrument the quantities that would reveal silent corruption — an importance ratio pinned away from 1.0 is worth more than any reward plot.</p></div>
+    </li>
+    <li>
+      <span class="head">A prompt's claims about its environment are an executable contract</span>
+      <div class="body"><p>Advertising <code>sympy</code> before installing it killed every compliant rollout. The inverse is just as costly: 392 training tasks assumed packages the sandbox lacked, and nothing checked that data and environment agreed.</p></div>
+    </li>
+    <li>
+      <span class="head">After a string-replacement edit, grep for the siblings you did not change</span>
+      <div class="body"><p>Switching the answer wrapper in one prompt template left three others — including the control arm — asking for the old one. A tolerant extractor hid the inconsistency instead of failing loudly.</p></div>
+    </li>
+    <li>
+      <span class="head">For memory, the tail statistic is the cause; the mean is the alibi</span>
+      <div class="body"><p>An OOM was blamed on mean completion length growing 155→324. The mean had barely moved. A single 2,033-token rollout padded its whole microbatch.</p></div>
+    </li>
+    <li>
+      <span class="head">Leak prevention protects an optimization target, not a measurement</span>
+      <div class="body"><p>Held-out grading belongs in the training reward, where a policy can special-case a shown test. A frozen model at evaluation cannot game anything, and narrowing the graded set there only makes the number comparable to nothing.</p></div>
+    </li>
+    <li>
+      <span class="head">A published benchmark number is a protocol, not a capability</span>
+      <div class="body"><p>A reported MBPP of 63.2 could not be reproduced. Two verified differences: 378 hand-sanitized problems against our 500, and a prompt containing the first assert. Porting the prompt alone moved nothing — and helped the trained model while <em>hurting</em> the base one, which is the signature of a format effect wearing a capability costume.</p></div>
+    </li>
+    <li>
+      <span class="head">Fixing a real defect does not confirm the story you told about it</span>
+      <div class="body"><p>Empty assertion messages were a genuine bug. Fixing them changed behaviour measurably — and moved the outcome by 0.6 points. The defect was real; it was not the explanation.</p></div>
+    </li>
+    <li>
+      <span class="head">Derive process liveness from an authoritative source, not a name match</span>
+      <div class="body"><p><code>pkill -f pattern</code> matches the shell running the check. A PID file recorded the <code>tee</code> at the end of a pipeline rather than the trainer. The GPU's own process list was the only reliable answer.</p></div>
+    </li>
+    <li>
+      <span class="head">Most of the gain arrives in the first third of training</span>
+      <div class="body"><p>Across every run, 85–94% of each benchmark's total improvement was present by step 40 of 150. The remaining 110 steps bought GSM8K a few points and nothing else. Checkpoint early and evaluate often enough to notice.</p></div>
+    </li>
+  </ol>
+</section>
+
+<section>
+  <div class="section-rule"><span class="section-no">08</span><h2>Still open</h2></div>
+
+  <p><strong>The code collapse.</strong> The final run scored HumanEval 27.4 — half the earlier lineage — and it was already at 32.3 by checkpoint 30, so it was baked in from the start rather than degraded into. The one code-side variable that changed is the KodCode difficulty band: this run trained only on problems the base model already solves 65% of the time. That is a single dataset rebuild away from being answered.</p>
+
+  <p><strong>Whether the gate can be made difficulty-aware.</strong> Tool use falls to zero and accuracy holds. If a checkpoint could be shown to reserve the tool for problems it cannot do unaided, the tool-augmented framing would be earned rather than asserted. Nothing measured so far shows that.</p>
+
+  <p><strong>Where the training step actually spends its time.</strong> Phase timers were added late and gave one clean reading: generation 67% of the rollout phase, sandbox 19%, repair 13% — but the rollout phase is only ~17% of the step. The optimizer is 83%, and every speedup candidate on the list targets the other 17%.</p>
+</section>
+
+<footer>
+  <p>Every figure here traces to a JSON result file or a saved completions parquet in the repository. Numbers were regenerated from those sources rather than transcribed.</p>
+  <p>Claims that changed during the project are marked as corrections rather than quietly replaced, because the sequence — what was believed, what the data said, what survived — is the useful part.</p>
+</footer>
+
+</div>
