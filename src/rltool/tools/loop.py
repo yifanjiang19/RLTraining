@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 import threading
 from typing import Any, Protocol
 
@@ -180,6 +181,13 @@ class ToolRolloutEngine:
                 f"preambles length {len(pre)} != batch size {len(prompt_ids_batch)}"
             )
         n = len(prompt_ids_batch)
+        # Per-call phase timings, read by the training adapter and logged
+        # alongside step_time. TRL reports only step_time, so without this the
+        # split between generation, sandbox and backward is invisible -- and every
+        # speedup decision is a guess about which one dominates.
+        self.timings = {"generate_s": 0.0, "sandbox_s": 0.0,
+                        "repair_s": 0.0, "turns": 0}
+        _t0_total = time.perf_counter()
         rollouts = [
             Rollout(
                 prompt_ids=list(prompt_ids_batch[i]),
@@ -209,6 +217,7 @@ class ToolRolloutEngine:
                 rollouts[i].prompt_ids + rollouts[i].completion_ids for i in active
             ]
             max_new = min(self.max_tokens_per_turn, max(budgets[i] for i in active))
+            _t0 = time.perf_counter()
             outputs = self.backend.generate(
                 prompt_token_ids=inputs,
                 stop=self.protocol.stop_sequences(),
@@ -216,6 +225,8 @@ class ToolRolloutEngine:
                 temperature=temperature,
                 seed=seed,
             )
+            self.timings["generate_s"] += time.perf_counter() - _t0
+            self.timings["turns"] += 1
 
             still_active: list[int] = []
             pending: list[tuple[int, str]] = []
@@ -254,12 +265,14 @@ class ToolRolloutEngine:
                 rollout.finish_reason = output.finish_reason or "stop"
 
             if pending:
+                _t0 = time.perf_counter()
                 results = _runner().run(
                     self.sandbox.execute_many(
                         [pre[idx] + code for idx, code in pending],
                         timeout_s=self.tool_timeout_s,
                     )
                 )
+                self.timings["sandbox_s"] += time.perf_counter() - _t0
                 for (idx, _code), result in zip(pending, results):
                     rollout = rollouts[idx]
                     rendered = self.protocol.render_result(result.summary())
@@ -287,10 +300,28 @@ class ToolRolloutEngine:
                         run_public_tests(self.sandbox, tasks[i], sol) for i, sol in items
                     ))
 
+                _t0 = time.perf_counter()
                 verdicts = _runner().run(_public_all(repairs))
+                self.timings["repair_s"] += time.perf_counter() - _t0
                 for (idx, _sol), verdict in zip(repairs, verdicts):
                     rollout = rollouts[idx]
                     if verdict.status == "no_public_tests":
+                        rollout.finish_reason = "stop"
+                        continue
+                    # Stop on success. Previously a PASS fell through to the same
+                    # render-and-continue path as a failure, so the loop solicited
+                    # a revision from solutions that needed none -- and the model
+                    # complied by damaging them. Measured on ck50 few-shot repair,
+                    # HumanEval: of 7 rollouts that genuinely revised, 5 had
+                    # already passed the public test, 4 turned a correct solution
+                    # into a wrong one, and 0 improved. One emitted a literally
+                    # empty <solution> after being told "1/1 public tests passed".
+                    #
+                    # Passing the public subset is not proof of correctness -- the
+                    # held-out tests still decide the reward -- but asking for a
+                    # rewrite has negative measured value, so the model is left
+                    # with the answer it already committed to.
+                    if verdict.all_passed:
                         rollout.finish_reason = "stop"
                         continue
                     rendered = self.protocol.render_test_result(
@@ -307,6 +338,8 @@ class ToolRolloutEngine:
                     still_active.append(idx)
 
             active = still_active
+
+        self.timings["rollout_s"] = time.perf_counter() - _t0_total
 
         for rollout in rollouts:
             if len(rollout.completion_ids) >= self.max_completion_tokens:

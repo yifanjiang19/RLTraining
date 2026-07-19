@@ -377,3 +377,109 @@ def test_math_rollouts_never_repair():
     engine.max_repair_turns = 1
     rollout = engine.generate([[1, 2, 3]], code_tasks=[None])[0]
     assert rollout.num_repairs == 0
+
+
+def test_repair_does_not_fire_when_public_tests_pass(monkeypatch):
+    """A passing public test must END the rollout, not solicit a rewrite.
+
+    Previously a PASS fell through to the same render-and-continue path as a
+    failure. Measured on ck50 few-shot repair, HumanEval: of 7 rollouts that
+    genuinely revised, 5 had ALREADY passed the public test, 4 turned a correct
+    solution into a wrong one, and 0 improved. HumanEval/83 emitted a literally
+    empty <solution> after being told "1/1 public tests passed".
+    """
+    from rltool.rewards import code_reward
+    from rltool.tools.protocol import FencedProtocol
+
+    # passed == total -> all_passed
+    monkeypatch.setattr(code_reward, "run_public_tests", FakePublicTests(1, 1))
+
+    engine = ToolRolloutEngine(
+        backend=ScriptedBackend([
+            ["<solution>\ndef f(x):\n    return x\n</solution>"],
+            ["<solution></solution>"],   # what the model did when asked again
+        ]),
+        tokenizer=ByteTokenizer(),
+        protocol=FencedProtocol(),
+        sandbox=FakeSandbox([]),
+        max_tool_calls=3,
+        max_completion_tokens=100000,
+        max_repair_turns=1,
+    )
+    task = code_reward.CodeTask("t", "p", "asserts", ["assert f(1)==1", "assert f(2)==2"])
+    rollout = engine.generate([[1, 2, 3]], code_tasks=[task])[0]
+
+    assert rollout.num_repairs == 0, "a passing public test must not consume a repair turn"
+    assert TEST_MARKER not in rollout.text, "no feedback should be rendered on success"
+    assert rollout.finish_reason == "stop"
+    assert "<solution></solution>" not in rollout.text, "the rollout should have ended"
+
+
+def test_empty_solution_falls_back_to_the_previous_real_answer():
+    """`<solution></solution>` must not be graded as the answer.
+
+    Independent of the stop-on-success fix: a model can emit an empty block on
+    any turn, and taking the last match blindly would score zero for a rollout
+    that had already answered correctly.
+    """
+    from rltool.tools.protocol import extract_code_block
+
+    text = ("<solution>\ndef f(x):\n    return x\n</solution>\n"
+            "<test_result>\n1/1 public tests passed.\n</test_result>\n"
+            "<solution></solution>")
+    assert extract_code_block(text) == "def f(x):\n    return x"
+
+
+def test_engine_records_phase_timings():
+    """The rollout engine must populate timings for the training log.
+
+    TRL reports only step_time, so without this the split between generation,
+    sandbox and backward is invisible and every speedup decision is a guess about
+    which phase dominates. Backward is derived at read time as
+    step_time - timing/rollout_s; there is deliberately no backward_s key.
+    """
+    from rltool.tools.protocol import FencedProtocol
+
+    engine = ToolRolloutEngine(
+        backend=ScriptedBackend([
+            ["<python>\nprint(1)\n</python>"],
+            ["done \\boxed{1}"],
+        ]),
+        tokenizer=ByteTokenizer(),
+        protocol=FencedProtocol(),
+        sandbox=FakeSandbox(["1"]),
+        max_tool_calls=3,
+        max_completion_tokens=100000,
+    )
+    engine.generate([[1, 2, 3]])
+
+    for key in ("rollout_s", "generate_s", "sandbox_s", "repair_s", "turns"):
+        assert key in engine.timings, f"missing timing key {key!r}"
+    assert engine.timings["turns"] == 2, "one tool turn plus one answer turn"
+    assert engine.timings["generate_s"] > 0
+    assert engine.timings["sandbox_s"] > 0
+    assert engine.timings["repair_s"] == 0.0, "no repair turns were configured"
+    # the phases are components of the whole, never larger than it
+    assert engine.timings["rollout_s"] >= engine.timings["generate_s"]
+    assert engine.timings["rollout_s"] >= engine.timings["sandbox_s"]
+
+
+def test_timings_reset_between_calls():
+    """Accumulators must not carry over, or step N reports step 1..N's total."""
+    from rltool.tools.protocol import FencedProtocol
+
+    def _engine():
+        return ToolRolloutEngine(
+            backend=ScriptedBackend([["answer \\boxed{1}"]]),
+            tokenizer=ByteTokenizer(),
+            protocol=FencedProtocol(),
+            sandbox=FakeSandbox([]),
+            max_completion_tokens=100000,
+        )
+
+    engine = _engine()
+    engine.generate([[1, 2, 3]])
+    first = engine.timings["turns"]
+    engine.backend = ScriptedBackend([["answer \\boxed{1}"]])
+    engine.generate([[1, 2, 3]])
+    assert engine.timings["turns"] == first, "timings accumulated across calls"
