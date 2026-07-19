@@ -1,6 +1,9 @@
 .hf/
-data/
-results/
+# Anchored to the repo root. Unanchored `data/` also matched src/rltool/data/,
+# so the entire data-pipeline module was silently untracked -- a fresh clone
+# could not build a dataset.
+/data/
+/results/
 __pycache__/
 *.pyc
 .pytest_cache/
