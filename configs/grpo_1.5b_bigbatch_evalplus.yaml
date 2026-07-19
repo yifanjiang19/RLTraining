@@ -75,7 +75,7 @@ code_fraction: 0.5      # difference 2/2: downsample math so code is half the mi
                             # and matching demos. Ablated on the base model: helped GSM8K
                             # strict (+14.4) but hurt MATH-500 and HumanEval
 max_tool_calls: 3
-max_repair_turns: 3         # after a <solution>, run the PUBLIC test subset (1 of N)
+max_repair_turns: 1         # after a <solution>, run the PUBLIC test subset (1 of N)
                             # and let the model revise once. Reward switches to the
                             # HELD-OUT remainder automatically -- rewarding on the shown
                             # test would reward memorising what it was just told.
