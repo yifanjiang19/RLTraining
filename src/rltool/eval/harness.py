@@ -13,7 +13,7 @@ import dataclasses
 from typing import Any
 
 from rltool.data.schema import Example
-from rltool.rewards.code_reward import grade_code_batch
+from rltool.rewards.code_reward import grade_code_batch, split_tests
 from rltool.rewards.math_reward import grade_math
 from rltool.sandbox.client import SandboxClient
 from rltool.tools.chat import apply_chat_template_ids
@@ -106,9 +106,27 @@ class EvalHarness:
         max_repair_turns: int = 0,
         lenient: bool = False,
         reminder: bool = False,
+        show_first_test: bool = False,
+        no_tool_prompt: bool = False,
     ) -> None:
         self.lenient = lenient
         self.reminder = reminder
+        # EvalPlus-style prompting; see Example.prompt(). Leaks one graded assert
+        # into the prompt, so the accuracy it produces is comparable to published
+        # MBPP numbers but is NOT this project's held-out metric.
+        self.show_first_test = show_first_test
+        self.max_repair_turns = max_repair_turns
+        # Use the no-tool SYSTEM PROMPT while keeping the tool arm's engine --
+        # tool budget, repair budget, everything. The model is told "You cannot
+        # run code" and given no demonstrations, but the loop still runs the
+        # public tests on its <solution> and feeds <test_result> back.
+        #
+        # This isolates FEEDBACK from TOOL ACCESS. Every repair measurement so far
+        # confounds them: the model had a sandbox it used poorly AND received test
+        # results. If it cannot repair even when told exactly which assert failed
+        # and never offered a tool, "it cannot debug from a failing test" holds
+        # without that confound.
+        self.no_tool_prompt = no_tool_prompt
         self.tokenizer = tokenizer
         self.protocol = protocol
         self.sandbox = sandbox
@@ -127,18 +145,20 @@ class EvalHarness:
     def _prompt_ids(self, example: Example, use_tool: bool) -> list[int]:
         system = (
             self.protocol.system_prompt(example.task_type)
-            if use_tool
+            if use_tool and not self.no_tool_prompt
             else no_tool_system_prompt(example.task_type)
         )
         # Few-shot demonstrations only in the tool arm: the no-tool arm has nothing
         # to demonstrate, and adding unrelated exemplars there would confound the
         # tool/no-tool comparison with a shots effect.
-        shots = self.protocol.few_shot_messages(example.task_type) if use_tool else []
+        shots = ([] if self.no_tool_prompt
+                 else self.protocol.few_shot_messages(example.task_type)
+                 if use_tool else [])
         return apply_chat_template_ids(
             self.tokenizer,
             [{"role": "system", "content": system}]
             + shots
-            + [{"role": "user", "content": example.prompt()
+            + [{"role": "user", "content": example.prompt(self.show_first_test)
                 + (answer_reminder(example.task_type) if self.reminder else "")}],
         )
 
@@ -212,6 +232,25 @@ class EvalHarness:
         if code_indices:
             import asyncio
 
+            # Grade on ALL of the benchmark's tests, always -- including any the
+            # model was shown by the EvalPlus-style prompt or by a repair turn.
+            #
+            # Held-out grading belongs to TRAINING, not evaluation, and the two
+            # are not the same problem. In training the reward is an optimization
+            # target: show the policy a test and it can learn to special-case it,
+            # so train/grpo.py switches to the held-out split. In evaluation the
+            # model is frozen, nothing can be gamed, and the question is simply
+            # "does the function it produced pass MBPP". Grading 2 of 3 asserts
+            # answers a different question and makes the number comparable to
+            # nothing -- not to published MBPP figures, and not even to this
+            # project's own repair=0 arms, which would break the repair A/B.
+            #
+            # Showing a test makes the task easier; that belongs in the protocol
+            # description, not in the metric. Measured on MBPP, held-out scored
+            # HIGHER than full (36.2 vs 33.0 base, 47.8 vs 45.4 trained) simply
+            # because it is a shorter test -- there is no special-casing to correct
+            # for. The held-out figure stays available as a diagnostic; it is not
+            # the headline.
             tasks = [examples[i].to_code_task() for i in code_indices]
             codes = [records[i].extracted for i in code_indices]
             verdicts = asyncio.run(grade_code_batch(self.sandbox, tasks, codes))

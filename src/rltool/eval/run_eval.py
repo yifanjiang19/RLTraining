@@ -26,7 +26,11 @@ from rltool.sandbox.client import SandboxClient
 from rltool.tools.loop import shutdown_runner
 from rltool.tools.protocol import get_protocol
 
+# gsm_hard is NOT in the default list: it is a diagnostic, not one of the four
+# benchmarks the project reports against. Request it explicitly with
+# --benchmarks gsm_hard.
 BENCHMARKS = ["gsm8k", "math500", "humaneval", "mbpp"]
+ALL_BENCHMARKS = BENCHMARKS + ["gsm_hard"]
 
 
 def load_model(model_path: str, seed: int, gpu_fraction: float, max_len: int):
@@ -115,6 +119,22 @@ def main() -> None:
     parser.add_argument("--answer-reminder", action="store_true",
                         help="append a format reminder to the user turn "
                              "(ablation; changes the trained prompt)")
+    parser.add_argument("--no-tool-prompt", action="store_true",
+                        help="use the no-tool SYSTEM PROMPT (\"You cannot run "
+                             "code\") while keeping the tool arm's engine and "
+                             "repair budget. Isolates feedback from tool access.")
+    parser.add_argument("--code-no-tool", action="store_true",
+                        help="code only: use the no-tool system prompt and no "
+                             "demos, while the engine keeps its budget. Pairs "
+                             "with --adaptive-tool for a per-domain prompt.")
+    parser.add_argument("--adaptive-tool", action="store_true",
+                        help="math only: instruct and demonstrate calling Python "
+                             "ONLY when the arithmetic warrants it, instead of "
+                             "always. Code rules are unchanged.")
+    parser.add_argument("--evalplus-prompt", action="store_true",
+                        help="EvalPlus-style MBPP prompt: description + FIRST assert "
+                             "in a docstring. Matches the protocol behind published "
+                             "MBPP numbers; leaks one graded assert into the prompt.")
     parser.add_argument("--repair-turns", type=int, default=0,
                         help="after a <solution>, run the PUBLIC test subset and "
                              "let the model revise. Reward stays on held-out tests.")
@@ -138,11 +158,16 @@ def main() -> None:
         tokenizer=tokenizer,
         protocol=get_protocol(args.protocol, args.max_tool_calls,
                               few_shot=not args.no_few_shot,
-                              reason_first=args.reason_first),
+                              reason_first=args.reason_first,
+                              repair=args.repair_turns > 0,
+                              adaptive=args.adaptive_tool,
+                              code_no_tool=args.code_no_tool),
         sandbox=SandboxClient(uds=args.sandbox_uds),
         max_tool_calls=args.max_tool_calls,
         max_completion_tokens=args.max_completion_tokens,
         lenient=args.lenient,
+        show_first_test=args.evalplus_prompt,
+        no_tool_prompt=args.no_tool_prompt,
         max_repair_turns=args.repair_turns,
         reminder=args.answer_reminder,
     )
@@ -152,6 +177,8 @@ def main() -> None:
         "model": args.model,
         "protocol": args.protocol,
         "few_shot": not args.no_few_shot,
+        "adaptive_tool": args.adaptive_tool,
+        "code_no_tool": args.code_no_tool,
         "seed": args.seed,
         "temperature": args.temperature,
         "max_tool_calls": args.max_tool_calls,
