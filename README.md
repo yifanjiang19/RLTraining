@@ -52,23 +52,51 @@ training set against all four evaluation sets. Writes `data/train.parquet` and
 `data/eval/*.parquet`; composition and drop counts go to `data/stats.json`.
 
 ```bash
+bash scripts/01_prepare_data.sh --kodcode-band 0.15 0.95
+```
+
+19,129 rows. This is the set behind the project's best GSM8K and MATH-500
+checkpoints — build it first unless you specifically want one of the variants
+below.
+
+| source | rows | share |
+|---|---|---|
+| gsm8k | 7,471 | 39.1% |
+| math | 5,660 | 29.6% |
+| kodcode | 5,661 | 29.6% |
+| mbpp | 337 | 1.8% |
+
+No `--source-ratios`: this is whatever the loaders and prefilters produce. The
+flag that matters is `--kodcode-band 0.15 0.95`, because the default is now
+`0.999 1.0`. Pass-rate 1.0 keeps 3,764 KodCode problems the base model solves 65%
+of; the wider band keeps 5,661 it solves 48% of. GRPO's advantage is the spread
+within a group, maximised near a 50% pass rate, so the wider band gives a
+slightly stronger gradient at the cost of harder problems.
+
+**The parquet is not the effective mix.** The configs that train on it also set
+`code_fraction: 0.5`, which downsamples math again at load time, so training sees
+~11,996 rows (5,998 code + 5,998 math) and MBPP's effective share is 2.8% rather
+than 1.8%. `run_config.json` inside a run directory records what was really used.
+
+### Variant: MBPP at 4x its share
+
+```bash
 bash scripts/01_prepare_data.sh \
   --source-ratios "gsm8k=0.3695,math=0.2800,kodcode=0.2800,mbpp=0.0705"
 ```
 
-4,779 rows, KodCode restricted to problems with a GPT pass rate of 1.0:
+4,779 rows, KodCode restricted to a GPT pass rate of 1.0:
 
-| source | rows | share |
-|---|---|---|
-| gsm8k | 1,766 | 37.0% |
-| math | 1,338 | 28.0% |
-| kodcode | 1,338 | 28.0% |
-| mbpp | 337 | 7.1% |
+| source | rows | share | baseline share |
+|---|---|---|---|
+| gsm8k | 1,766 | 37.0% | 39.1% |
+| math | 1,338 | 28.0% | 29.6% |
+| kodcode | 1,338 | 28.0% | 29.6% |
+| **mbpp** | **337** | **7.1%** | **1.8%** |
 
-The ratios are derived rather than chosen. MBPP's natural share of the pool is
-1.76%; four times that is 7.05%, and the remaining 92.95% is split among the
-other three sources in their original proportions so their relative weights stay
-put.
+The ratios are derived rather than chosen. MBPP's baseline share is 1.76%; four
+times that is 7.05%, and the remaining 92.95% splits among the other three in
+their original proportions so their relative weights stay put.
 
 **MBPP's absolute count does not move — 337 either way.** That is the entire
 usable MBPP training split (task_id 601-974; 11-510 is the test set we grade on).
@@ -81,36 +109,8 @@ the scarcest source relative to its share — at 7.1% MBPP caps the dataset at
 4,779 rows, at 20% it would cap it at 1,685. Upsampling is deliberately
 unsupported: repeating a prompt inside one run puts it in two different groups.
 
-Rebuilding overwrites `data/train.parquet` in place and `data/` is gitignored, so
-**copy the existing file first** if you want to keep it.
-
-### The baseline mix
-
-An earlier, larger set — 19,129 rows, the one behind this project's best GSM8K
-and MATH-500 checkpoints:
-
-```bash
-bash scripts/01_prepare_data.sh --kodcode-band 0.15 0.95
-```
-
-| source | rows | share |
-|---|---|---|
-| gsm8k | 7,471 | 39.1% |
-| math | 5,660 | 29.6% |
-| kodcode | 5,661 | 29.6% |
-| mbpp | 337 | 1.8% |
-
-No `--source-ratios`: this is whatever the loaders and prefilters produce. The
-flag that matters is `--kodcode-band 0.15 0.95`, since the default is now
-`0.999 1.0` — pass-rate 1.0 keeps 3,764 KodCode problems the base model solves
-65% of the time, the wider band keeps 5,661 it solves 48% of. GRPO's advantage is
-the spread within a group, maximised near a 50% pass rate, so the wider band
-gives a slightly stronger gradient at the cost of harder problems.
-
-**The parquet is not the effective mix.** The configs that trained on it also set
-`code_fraction: 0.5`, which downsamples math again at load time, so training saw
-~11,996 rows (5,998 code + 5,998 math) and MBPP's effective share was 2.8% rather
-than 1.8%. `run_config.json` inside a run directory records what was really used.
+Every build overwrites `data/train.parquet` in place and `data/` is gitignored,
+so **copy the existing file first** if you want to keep it.
 
 ## 3. Training
 
