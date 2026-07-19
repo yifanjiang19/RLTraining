@@ -42,6 +42,7 @@ search for the named symbol if a number no longer matches.
 | L30 | Decide statistical resolution before running, not after | Method |
 | L31 | Don't bundle independent operations into one shell invocation | Method |
 | L32 | Derive process liveness from an authoritative source, not a name match | Debugging |
+| L33 | After a string-replacement edit, grep for siblings you did not change | Method |
 
 ---
 
@@ -492,3 +493,36 @@ not a check.
 and still repeated — because the second occurrence wore different clothes
 (cleanup vs. status check). The durable fix is the mechanism (a PID file), not
 the note.
+
+### L33 — After a string-replacement edit, grep for siblings you did not change
+
+Switching the answer wrapper from `\boxed{}` to `<answer></answer>`, I replaced
+the string inside `_MATH_RULES` and stopped. Three other prompt sites still
+requested `\boxed`:
+
+- `_MATH_RULES_REASON_FIRST` — the reason-first ablation
+- `answer_reminder()` — the recency ablation
+- **`no_tool_system_prompt()` — the control arm**
+
+The third is the damaging one. Every tool-vs-no-tool comparison would have asked
+the control for one wrapper and the treatment for another, and the `\boxed`
+salvage path in the extractor would have *hidden* the inconsistency rather than
+making it fail. A whole sweep was already running before it was spotted; the
+partial results were discarded.
+
+This is the third instance of the same shape:
+
+| # | edit | sibling missed |
+|---|---|---|
+| L13 | escaped braces in one prompt template | the other template |
+| L12 | `except SystemExit: raise` in the outer block | the nested block in the `check` branch |
+| L33 | wrapper switched in `_MATH_RULES` | three other prompt sites |
+
+**Do:** after any string-replacement edit, `grep -rn` the old string across the
+repo before running anything. Cheap, and it catches the class. Better still,
+route the varying text through one function — the fix here was making every
+prompt call a shared `_answer_rule()`, so the next change has exactly one site.
+
+**Why tests did not catch it:** `test_math_prompt_asks_for_answer_tag` checked
+`get_protocol("fenced")` only. Prompt-content assertions need to be
+parametrised across *every* prompt-producing function, not the one being edited.
