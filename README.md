@@ -76,20 +76,47 @@ math again at load time, so training actually saw ~11,996 rows (5,998 code +
 5,998 math) and MBPP's effective share was 2.8%. The parquet is not the effective
 mix; check `run_config.json` in a run directory for what was really used.
 
-Other datasets built during the project, and the command for each:
+### The other two datasets
+
+**MBPP at 4x its baseline share** — 4,779 rows, no DeepScaleR, KodCode restricted
+to pass-rate 1.0:
 
 ```bash
-# filtered DeepScaleR, 6,740 rows at an exact mix
-bash scripts/01_prepare_data.sh \
-  --source-parquet deepscaler=data/solvable_deepscaler.parquet \
-  --source-ratios "deepscaler=0.10,gsm8k=0.25,math=0.35,kodcode=0.25,mbpp=0.05"
-
-# MBPP at 4x its ck70 share, 4,779 rows, no DeepScaleR
 bash scripts/01_prepare_data.sh \
   --source-ratios "gsm8k=0.3695,math=0.2800,kodcode=0.2800,mbpp=0.0705"
 ```
 
-Both write to `data/train.parquet`, so **back up the current one before
+| source | rows | share | ck70 share |
+|---|---|---|---|
+| gsm8k | 1,766 | 37.0% | 39.1% |
+| math | 1,338 | 28.0% | 29.6% |
+| kodcode | 1,338 | 28.0% | 29.6% |
+| **mbpp** | **337** | **7.1%** | **1.8%** |
+
+The ratios look arbitrary because they are derived: MBPP's baseline share (1.76%)
+multiplied by four gives 7.05%, and the remaining 92.95% is split among the other
+three in their original proportions, so their relative weights are unchanged.
+
+**MBPP's absolute count does not move.** 337 is the entire usable MBPP training
+split (task_id 601-974; 11-510 is the test set we grade on). Its share rose
+because everything else shrank — the model sees the same 337 problems, just more
+often relative to other sources. That also makes MBPP the cap: at 7.1% it limits
+the dataset to 4,779 rows; at 20% it would limit it to 1,685.
+
+**Filtered DeepScaleR** — 6,740 rows, adds 674 screened competition problems:
+
+```bash
+bash scripts/01_prepare_data.sh \
+  --source-parquet deepscaler=data/solvable_deepscaler.parquet \
+  --source-ratios "deepscaler=0.10,gsm8k=0.25,math=0.35,kodcode=0.25,mbpp=0.05"
+```
+
+This needs `data/solvable_deepscaler.parquet` to exist first — build it with the
+`filter_solvable` command below. Raw DeepScaleR passed only 5.2% of rollouts,
+which at G=8 means a 65% chance every rollout in a group fails and the group
+teaches nothing; screening lifted the survivors to 45.0%.
+
+All three write to `data/train.parquet`, so **back up the current one before
 regenerating** — `data/` is gitignored and a rebuild overwrites in place.
 `data/stats.json` records the ratios and drop counts that produced whatever is
 there now.
