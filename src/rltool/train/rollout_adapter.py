@@ -108,10 +108,25 @@ def build_rollout_func(
     max_tokens_per_turn: int = 1024,
     tool_timeout_s: float = 5.0,
     max_repair_turns: int = 0,
+    show_first_test: bool = False,
 ):
     """Return a `rollout_func` closure for GRPOTrainer."""
 
     def rollout_func(prompts: list, trainer: Any) -> dict:
+        # Re-roll the public/held-out split for this step. Set here, before any
+        # rollout runs, because BOTH the tests shown to the model (via
+        # run_public_tests inside the engine) and the tests it is graded on (via
+        # split_tests in the reward func) read this one value. Setting it once per
+        # step is what keeps those two in agreement; if they disagreed the model
+        # would be shown an assert and then graded on a set containing it.
+        #
+        # Constant within the step, so the G rollouts of a prompt share a split
+        # and their rewards stay comparable -- which is what GRPO's advantage
+        # baseline requires.
+        from rltool.rewards.code_reward import set_split_salt
+
+        set_split_salt(int(getattr(trainer.state, "global_step", 0)))
+
         backend = TRLVLLMBackend(
             trainer.vllm_generation, temperature=trainer.args.temperature
         )
@@ -145,7 +160,7 @@ def build_rollout_func(
                     tokenizer,
                     [{"role": "system", "content": protocol.system_prompt(example.task_type)}]
                     + protocol.few_shot_messages(example.task_type)
-                    + [{"role": "user", "content": example.prompt()}],
+                    + [{"role": "user", "content": example.prompt(show_first_test)}],
                 )
             )
             keys.append(text)
@@ -157,6 +172,23 @@ def build_rollout_func(
         ]
         rollouts = engine.generate(prompt_ids, temperature=trainer.args.temperature,
                                    code_tasks=code_tasks)
+
+        # Publish the rollout phase split into TRL's metric stream, so the log
+        # carries it next to step_time. Backward time is then step_time minus
+        # rollout_s: TRL times the whole step but nothing inside it, and without
+        # this every speedup decision is a guess about which phase dominates.
+        #
+        # Best-effort: a metrics-API change in TRL must not take down training.
+        # No timing/backward_s key: TRL times the whole step but nothing inside it,
+        # so backward is derived at READ time as step_time - timing/rollout_s.
+        # Emitting a null placeholder for it would look like broken instrumentation.
+        try:
+            for key in ("rollout_s", "generate_s", "sandbox_s", "repair_s", "turns"):
+                trainer._metrics["train"][f"timing/{key}"].append(
+                    float(engine.timings[key])
+                )
+        except Exception:  # noqa: BLE001 -- instrumentation is never load-bearing
+            pass
 
         # Fail loudly and locally if this invariant ever breaks again, rather than
         # letting it resurface as an async CUDA assert with a useless stack.

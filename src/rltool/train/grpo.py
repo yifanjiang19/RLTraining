@@ -25,7 +25,7 @@ from typing import Any
 
 from rltool.data.prepare import read_parquet
 from rltool.data.schema import Example
-from rltool.rewards.code_reward import grade_code_batch, split_tests
+from rltool.rewards.code_reward import grade_code_batch
 from rltool.rewards.math_reward import grade_math
 from rltool.sandbox.client import SandboxClient
 from rltool.tools.protocol import get_protocol
@@ -43,12 +43,27 @@ class _AsyncRunner:
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
 
+# Credit for a correct solution recovered from <python> when the model never
+# emitted <solution>. Set to FULL credit: correctness is the objective, and the
+# format is a means to measure it, not a thing to optimise for its own sake.
+#
+# Measured on run 20260719_122003Z: 18.1% of code rollouts scored 0 with no
+# <solution>, and 45% of those contained code passing the full suite -- 7.5pp of
+# the code signal discarded. At 1.0 all of that is recovered.
+#
+# The cost, stated because it is real: answer rate went 45% -> 99% across training
+# while only <solution> counted, and paying the same for an unformatted answer
+# removes that pressure. Watch `answer rate` in the next run's evals -- if strict
+# accuracy falls while lenient holds, the format contract is eroding and this is
+# why. 0.5 splits the difference if that happens.
+CODE_FALLBACK_CREDIT = 1.0
+
+
 def build_reward_funcs(
     examples_by_prompt: dict[str, Example],
     protocol,
     sandbox: SandboxClient,
     runner: _AsyncRunner,
-    repair_turns: int = 0,
 ):
     def _examples(rollout_key):
         return [examples_by_prompt[k] for k in rollout_key]
@@ -67,22 +82,53 @@ def build_reward_funcs(
     def code_reward_func(completions, rollout_key=None, rollout_text=None, **kwargs):
         rewards: list[float | None] = [None] * len(rollout_key)
         indices, tasks, codes = [], [], []
+        fallback: set[int] = set()   # graded from <python>, not <solution>
         for i, (key, text) in enumerate(zip(rollout_key, rollout_text)):
             example = examples_by_prompt[key]
             if example.task_type != "code":
                 continue
             indices.append(i)
-            task = example.to_code_task()
-            if repair_turns:
-                # The public subset was shown to the model during the rollout;
-                # rewarding on it would reward memorising what it was just told.
-                _, task = split_tests(task)
-            tasks.append(task)
-            codes.append(protocol.extract_answer(text, "code"))
+            # Grade on ALL of the task's tests, including the one the repair turn
+            # showed. Same basis as evaluation (eval/harness.py), so the training
+            # reward and the reported benchmark number mean the same thing.
+            #
+            # This used to grade the held-out remainder only, on the reasoning that
+            # an assertion message names its input and expected value, so grading
+            # the shown test rewards memorising what the model was just told. Two
+            # things retired that argument:
+            #
+            #   * The public test is now sampled per step (code_reward.split_tests
+            #     keys on task_id AND the step salt), so there is no fixed target
+            #     to special-case -- next step a different test is public.
+            #   * Grading is all-or-nothing. Passing the shown test alone scores
+            #     zero; the solution must pass every other test regardless, and a
+            #     rollout that does needed no help from the leak.
+            #
+            # What it buys: the reward rests on the full suite rather than N-1
+            # (3 asserts instead of 2 on MBPP, ~7 instead of ~6 on HumanEval), and
+            # train/eval can no longer disagree about what "correct" means.
+            tasks.append(example.to_code_task())
+            # Fall back to the executed <python> block when no <solution> was
+            # emitted, at FULL credit (see CODE_FALLBACK_CREDIT).
+            #
+            # Measured on run 20260719_122003Z: 18.1% of code rollouts scored 0
+            # with no <solution> at all, and 45% of those contained code that
+            # passes the full suite -- 7.5pp of the code signal, discarded.
+            # Without the fallback GRPO cannot tell "wrote correct code, forgot
+            # the tag" from "wrote wrong code"; both are 0, so the gradient
+            # carries no information about the difference.
+            #
+            code = protocol.extract_answer(text, "code")
+            if code is None:
+                code = protocol.extract_answer(text, "code", lenient=True)
+                if code is not None:
+                    fallback.add(i)
+            codes.append(code)
         if indices:
             verdicts = runner.run(grade_code_batch(sandbox, tasks, codes))
             for i, verdict in zip(indices, verdicts):
-                rewards[i] = verdict.reward
+                rewards[i] = verdict.reward * (
+                    CODE_FALLBACK_CREDIT if i in fallback else 1.0)
         return rewards
 
     math_reward_func.__name__ = "math"
@@ -110,6 +156,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-generations", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--resume-from", default=None,
+                        help="path to a checkpoint-N directory to resume from. "
+                             "Restores optimizer, LR schedule, RNG and step count "
+                             "from trainer_state.json -- not just the weights.")
     parser.add_argument("--run-id", default=None,
                         help="run identifier; defaults to a UTC timestamp. Recorded "
                              "in run_config.json so a checkpoint can be traced back "
@@ -128,6 +178,7 @@ def main() -> None:
             "seed": args.seed,
             "num_generations": args.num_generations,
             "limit": args.limit,
+            "resume_from": args.resume_from,
         },
     )
 
@@ -149,11 +200,51 @@ def main() -> None:
     if config.get("limit"):
         examples = examples[: int(config["limit"])]
 
+    # Rebalance the math/code mix by subsampling the majority domain.
+    #
+    # The natural mix is 13131 math / 5998 code (69/31), so ~31% of each update's
+    # gradient comes from code. code_fraction: 0.5 downsamples math to match the
+    # code count, raising code's share of the update ~1.6x.
+    #
+    # Note what this does NOT fix. Measured over the first 64 steps of run
+    # 20260719_031952Z, code carried MORE within-group variance than math
+    # (std 0.439 vs 0.491 late, and P(all 8 rollouts identical) = 4.0% for code
+    # vs 1.1% for math). Code groups were already producing gradient nearly every
+    # step; they were simply learning ~3x slower (+0.068 vs +0.208 over the run).
+    # So this buys more code steps, not more signal per step, and it spends math
+    # data -- the half that was working -- to do it.
+    #
+    # Subsampling is seeded and takes a contiguous stride rather than a shuffle so
+    # the same config always yields the same subset.
+    code_fraction = config.get("code_fraction")
+    if code_fraction:
+        import random
+
+        target = float(code_fraction)
+        code = [e for e in examples if e.task_type == "code"]
+        math = [e for e in examples if e.task_type == "math"]
+        # keep every code example; trim math to hit the ratio
+        want_math = int(len(code) * (1 - target) / target) if target > 0 else len(math)
+        if want_math < len(math):
+            rng = random.Random(seed)
+            math = rng.sample(math, want_math)
+        examples = code + math
+        rng = random.Random(seed)
+        rng.shuffle(examples)
+        print(f"    rebalanced to code_fraction={target}: "
+              f"{len(code)} code + {len(math)} math = {len(examples)}")
+
+    # EvalPlus-style prompting: show the FIRST test in the question. Must be read
+    # BEFORE examples_by_prompt is built -- that dict is keyed by the rendered
+    # prompt text and the rollout adapter looks examples up by the same string, so
+    # the two must render identically or every lookup raises KeyError.
+    show_first_test = bool(config.get("evalplus_prompt", False))
+
     # The prompt text is the join key back to the Example, so duplicates would
     # silently mis-score. Drop them rather than let the dict last-write-wins.
     examples_by_prompt: dict[str, Example] = {}
     for example in examples:
-        examples_by_prompt.setdefault(example.prompt(), example)
+        examples_by_prompt.setdefault(example.prompt(show_first_test), example)
     unique = list(examples_by_prompt)
     dropped = len(examples) - len(unique)
     print(f"    {len(unique)} unique prompts ({dropped} duplicates dropped)")
@@ -170,6 +261,11 @@ def main() -> None:
         int(config.get("max_tool_calls", 3)),
         few_shot=bool(config.get("few_shot", True)),
         reason_first=bool(config.get("reason_first", False)),
+        # Tied to the same config key that enables the loop, so the prompt and
+        # the mechanism can never disagree about whether repair happens.
+        repair=int(config.get("max_repair_turns", 0)) > 0,
+        adaptive=bool(config.get("adaptive_tool", False)),
+        code_no_tool=bool(config.get("code_no_tool", False)),
     )
     sandbox = SandboxClient(uds=config.get("sandbox_uds", "/run/rltool/exec.sock"))
     runner = _AsyncRunner()
@@ -218,12 +314,12 @@ def main() -> None:
         max_tokens_per_turn=int(config.get("max_tokens_per_turn", 1024)),
         tool_timeout_s=float(config.get("tool_timeout_s", 5.0)),
         max_repair_turns=int(config.get("max_repair_turns", 0)),
+        show_first_test=show_first_test,
     )
 
     trainer = GRPOTrainer(
         model=model_name,
-        reward_funcs=build_reward_funcs(examples_by_prompt, protocol, sandbox, runner,
-                                        repair_turns=int(config.get('max_repair_turns', 0))),
+        reward_funcs=build_reward_funcs(examples_by_prompt, protocol, sandbox, runner),
         args=training_args,
         train_dataset=dataset,
         rollout_func=rollout_func,
@@ -239,6 +335,10 @@ def main() -> None:
         "protocol": protocol.name,
         "few_shot": getattr(protocol, "few_shot", None),
         "reason_first": getattr(protocol, "reason_first", None),
+        "evalplus_prompt": show_first_test,
+        "adaptive_tool": bool(config.get("adaptive_tool", False)),
+        "code_no_tool": bool(config.get("code_no_tool", False)),
+        "code_fraction": code_fraction,
         "max_tool_calls": protocol.max_calls,
         "system_prompt_math": protocol.system_prompt("math"),
         "system_prompt_code": protocol.system_prompt("code"),
@@ -249,7 +349,11 @@ def main() -> None:
 
     print(f"==> run {run_id}: {training_args.max_steps} steps, "
           f"G={training_args.num_generations}, seed={seed}")
-    trainer.train()
+    # resume_from_checkpoint restores the optimizer moments, the LR schedule
+    # position and the RNG state, not only the weights. Loading the checkpoint as
+    # `model:` instead would silently restart AdamW from zero and re-run warmup,
+    # which is a different experiment wearing the same name.
+    trainer.train(resume_from_checkpoint=config.get("resume_from"))
     trainer.save_model(output_dir)
 
     latest = Path("results/grpo_latest")
