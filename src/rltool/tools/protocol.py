@@ -152,20 +152,67 @@ def extract_boxed(text: str) -> str | None:
 
 
 def extract_code_block(text: str, lenient: bool = False) -> str | None:
-    """Extract a final code answer, most reliable signal first.
+    r"""Extract a final code answer: the LAST candidate by position in the text.
 
-        1. <solution>...</solution>   what the prompt asks for
-        2. a fenced ```python block
-        3. the last executed <python> block defining a function   (lenient only)
+    Candidates, considered as ONE positional set rather than a priority order:
 
-    Step 3 is justified by reading failures: the dominant code failure is the model
-    writing the function inside <python>, running it, narrating "Correct on both
-    cases." -- verbatim from the demonstration -- and stopping without <solution>.
-    The executed block is what it treats as its answer.
+        <solution>...</solution>              non-empty, always
+        <python>...</python>                  containing a `def`, LENIENT ONLY
+        a fenced ```python block              fallback when neither appears
+
+    Position, not tag type, decides. The model's last word is its answer, and a
+    multi-turn rollout can end on either tag: it commits a <solution>, the public
+    test fails, and it goes back to <python> to debug. Preferring <solution>
+    unconditionally -- the previous behaviour -- graded a version the model had
+    already moved past. Measured on run 20260719_110301Z: 4 of 1315 rollouts
+    (0.3%) had a <python> block after their last <solution>.
+
+    Two guards, both learned from real failures:
+
+    Empty <solution></solution> is skipped. HumanEval/83 emitted one after being
+    told "1/1 public tests passed"; taking the last match blindly graded the empty
+    string and scored zero for a rollout that had already answered correctly.
+
+    A <python> block only counts if it contains `def`. Tool calls are usually
+    scratch -- `print(f(3))` to inspect a value -- and grading that instead of a
+    real solution would turn a correct rollout into a failure. Requiring a
+    definition keeps exploration out of the candidate set.
+
+    The bare-fence fallback stays last-resort: it fires only when the model used
+    neither tag, which the prompt explicitly asks it not to do.
     """
-    match = re.search(r"<solution>(.*?)</solution>", text, re.DOTALL)
-    if match:
+    candidates: list[tuple[int, str]] = []
+
+    for match in re.finditer(r"<solution>(.*?)</solution>", text, re.DOTALL):
         body = match.group(1)
+        if body.strip():
+            candidates.append((match.start(), body))
+
+    # Counted at BOTH strictness levels. A rollout whose <python> block defines a
+    # function that passes the tests solved the problem; withholding credit for a
+    # missing tag measures compliance, not capability.
+    #
+    # Measured on run 20260719_122003Z: 18.1% of code rollouts had no <solution>
+    # at all, and 45% of those contained code passing the full suite -- 7.5pp of
+    # the code signal, previously scored zero.
+    #
+    # This also makes eval agree with the training reward, which credits the same
+    # fallback at CODE_FALLBACK_CREDIT = 1.0 (train/grpo.py). The two disagreeing
+    # about what counts as an answer is exactly the train/eval drift PLAN.md risk
+    # #3 warns about.
+    #
+    # CONSEQUENCE: for CODE, strict and lenient are now identical -- the two-pass
+    # grading in eval/harness.py will report the same number in both columns.
+    # The strict/lenient split remains meaningful only for MATH, where lenient
+    # salvages prose answers with no \boxed{}.
+    for match in re.finditer(r"<python>\s*\n?(.*?)(?:</python>|$)", text,
+                             re.DOTALL):
+        body = match.group(1)
+        if "def " in body:
+            candidates.append((match.start(), body))
+
+    if candidates:
+        body = max(candidates, key=lambda c: c[0])[1]
         inner = re.search(r"```(?:python)?\s*\n(.*?)```", body, re.DOTALL)
         return (inner.group(1) if inner else body).strip()
 
@@ -173,11 +220,6 @@ def extract_code_block(text: str, lenient: bool = False) -> str | None:
     if blocks:
         return blocks[-1].strip()
 
-    if lenient:
-        for block in reversed(re.findall(r"<python>\s*\n?(.*?)(?:</python>|$)",
-                                         text, re.DOTALL)):
-            if "def " in block:
-                return block.strip()
     return None
 
 
@@ -232,9 +274,17 @@ class ToolProtocol(abc.ABC):
         """Render public-test feedback for the model to repair against.
 
         Only the PUBLIC subset reaches this; the graded tests are never run here.
-        The detail string carries assertion text, which names the input and the
-        expected value -- that is the point, it is what makes repair possible, and
-        it is exactly why the graded tests must stay hidden.
+        The detail string carries the failing assertion and both operand values,
+        e.g. `assert remove_Occ("hello","l") == "heo" (got 'hello', expected
+        'heo')`. That is the point -- it is what makes repair possible, and it is
+        exactly why the graded tests must stay hidden.
+
+        This only became true when detail_for was added to the sandbox harness.
+        Tests are exec'd directly rather than under pytest, so there is no
+        assertion rewriting, and a bare assert previously yielded an EMPTY
+        message. Every repair measurement taken before that fix -- 1 recovery in
+        244 on ck70, 0 in 263 on MBPP -- was made against feedback that named no
+        input and no expected value.
         """
         if total and passed == total:
             body = f"{passed}/{total} public tests passed."
@@ -242,7 +292,21 @@ class ToolProtocol(abc.ABC):
             body = f"{passed}/{total} public tests passed."
             if detail:
                 body += f"\n{detail[:600]}"
-            body += "\nFix the function and give the corrected version."
+            # Name the format HERE, not only in the system prompt. This message is
+            # what the model reads at the moment it decides what to emit; the
+            # system prompt's "emit a corrected <solution></solution>" sits
+            # hundreds of tokens back, behind the question, the demos, and any
+            # tool call. Previously this line said only "give the corrected
+            # version", so the recency-salient instruction was the vague one and
+            # the specific one was buried -- and the observed failures are format
+            # failures: HumanEval/83 emitted an empty <solution></solution>, and
+            # 230/496 base-model MBPP repairs replied with a bare fence-closer.
+            #
+            # Note this hypothesis has been tested once and failed: adding the
+            # system-prompt block raised trivial replies 46% -> 79% and left
+            # recovery at 0. This is the cheaper, more local version of it.
+            body += ("\nFix the function and give the corrected version inside "
+                     "<solution></solution> tags.")
         return f"\n<test_result>\n{body}\n</test_result>\n"
 
     def few_shot_messages(self, task_type: str) -> list[dict]:
@@ -309,6 +373,37 @@ first, then computing it with Python.
 - ALWAYS end your reply with {answer_rule}
 - At most {max_calls} tool calls."""
 
+# Selected with adaptive=True. MATH ONLY -- code always uses the tool, since
+# writing a function and never running it is the dominant code failure mode.
+#
+# Motivation is measured, not aesthetic. Tool calls per GSM8K rollout fell
+# monotonically across training -- base 0.99, ck40 0.82, ck50 0.67, ck60 0.51,
+# ck70 0.35 -- while GSM8K accuracy rose 26.8 -> 73.5 and MATH-500 31.8 -> 56.0.
+# RL discovered a gating policy on its own: answer directly, reach for Python only
+# when the arithmetic is beyond doing in one's head. This prompt states that policy
+# up front instead of making 40+ GRPO steps rediscover it.
+#
+# "Only when complex" alone would be useless -- judging complexity is exactly the
+# metacognition a 1.5B model lacks. So the rule gives concrete triggers, and the
+# demonstrations carry the real weight: one problem answered directly, one using
+# the tool. LEARNING.md L4 -- prose rules lose to a strong prior, a worked
+# trajectory competes with it. The existing math demos BOTH call the tool, which
+# is why they teach unconditional use.
+_MATH_RULES_ADAPTIVE = """You solve math problems, using Python only when the \
+arithmetic warrants it.
+
+- Decide first whether you need the tool. If the arithmetic is a step or two you
+  can do reliably in your head, just do it and answer.
+- Call Python when the work is genuinely error-prone: several chained operations,
+  fractions or decimals that do not divide cleanly, powers or roots, numbers large
+  enough to slip on, or anything symbolic. `sympy`, `math`, `fractions` are
+  available. There is no network.
+- `print(...)` anything you want to see.
+- A wrong answer computed in your head costs exactly as much as a wrong answer from
+  the tool. When in doubt, use the tool.
+- ALWAYS end your reply with {answer_rule}
+- At most {max_calls} tool calls."""
+
 _CODE_RULES_REASON_FIRST = """You solve programming problems by working out the approach \
 first, then writing and testing Python.
 
@@ -320,13 +415,46 @@ first, then writing and testing Python.
 - At most {max_calls} tool calls."""
 
 
+# Appended to the code system prompt when the repair loop is enabled.
+#
+# Measured necessity. Without it, <test_result> was injected as raw text mid-turn
+# and documented nowhere -- not in the rules, not in the demos -- while <result>
+# WAS documented ("Continue reasoning after the result arrives"). The model had no
+# continuation pattern for the undocumented tag and fell back to whatever the
+# surrounding surface form suggested. On MBPP, whose answers end in an open
+# ```python fence, 230 of 496 repair turns (46%) responded with the closing fence
+# and EOS -- median 71 characters generated after the feedback. Example: given
+# `TypeError: replace expected at most 3 arguments, got 4`, a one-line fix, the
+# model emitted ``` and stopped.
+#
+# HumanEval did not show this (142/142 produced new code, median 372 chars)
+# because its prompts are bare function signatures, where "continue" naturally
+# means "write code". So the same missing instruction cost nothing on one
+# benchmark and nearly everything on the other -- which is why the MBPP repair
+# arm read as "the model cannot use feedback" when it had never been told to.
+_TEST_RESULT_BLOCK = """
+
+After you give a <solution>, it is run against a sample test and you receive:
+
+<test_result>
+0/1 public tests passed.
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+Fix the function and give the corrected version inside <solution></solution> tags.
+</test_result>
+
+This is not the end of your turn. When a <test_result> reports a failure, read
+the error, then emit a corrected <solution></solution>. Do not stop and do not
+merely close a code fence -- the corrected solution is what gets graded."""
+
+
 class FencedProtocol(ToolProtocol):
     """Markdown-ish fenced tags. Avoids JSON escaping entirely."""
 
     name = "fenced"
 
     def __init__(self, max_calls: int = 3, few_shot: bool = True,
-                 reason_first: bool = False) -> None:
+                 reason_first: bool = False, repair: bool = False,
+                 adaptive: bool = False, code_no_tool: bool = False) -> None:
         self.max_calls = max_calls
         # Swaps BOTH the rules text and the demonstrations. Changing only the
         # instruction would be a weak test: demonstrations dominate prose rules
@@ -338,18 +466,55 @@ class FencedProtocol(ToolProtocol):
         # no demonstration turns. Kept as a switch rather than a deleted branch so
         # the ablation can be re-measured on the current sandbox at any time.
         self.few_shot = few_shot
+        # Gates _TEST_RESULT_BLOCK. Off by default so a run without the repair
+        # loop never describes feedback it will not receive -- otherwise the
+        # repair A/B would differ in two things at once, prompt and mechanism.
+        self.repair = repair
+        # MATH ONLY. Code always uses the tool -- writing a function and never
+        # running it is already the dominant code failure, so gating it would make
+        # that worse. reason_first takes precedence if both are set, since the two
+        # prescribe conflicting first moves.
+        self.adaptive = adaptive
+        # Code gets the NO-TOOL system prompt ("You cannot run code") and no
+        # demonstrations, while the rollout engine keeps its full budget. The
+        # model does not call Python -- measured tools=0.00 -- but its <solution>
+        # is still run against the public test and the result fed back.
+        #
+        # Measured on checkpoint-70, EvalPlus prompt, repair=4:
+        #   code prompt          HumanEval  MBPP
+        #   few-shot / tool           55.5  46.4   (repair 0, its best)
+        #   no-tool                   57.3  49.4
+        # and on the BASE model the same swap gives 59.8 / 48.8 -- better than the
+        # trained checkpoint on HumanEval. The tool prompt handicaps code: the
+        # model spends tokens on calls it uses badly and often never emits
+        # <solution>. See progress_23_49.md.
+        #
+        # Set independently of `adaptive`, which governs math only, so the two
+        # domains can carry different prompts in one run.
+        self.code_no_tool = code_no_tool
 
     def system_prompt(self, task_type: str) -> str:
-        if self.reason_first:
+        if self.code_no_tool and task_type == "code":
+            return no_tool_system_prompt("code")
+        if self.adaptive and task_type == "math" and not self.reason_first:
+            rules = _MATH_RULES_ADAPTIVE
+        elif self.reason_first:
             rules = (_MATH_RULES_REASON_FIRST if task_type == "math"
                      else _CODE_RULES_REASON_FIRST)
         else:
             rules = (_MATH_RULES if task_type == "math" else _CODE_RULES)
         rules = rules.format(max_calls=self.max_calls,
                              answer_rule=self._answer_rule())
-        return (
-            rules
-            + """
+        prompt = rules + self._tool_syntax_block()
+        # Code only: math rollouts pass code_tasks=None, so repair is unreachable
+        # there and describing it would be a lie.
+        if self.repair and task_type == "code":
+            prompt += _TEST_RESULT_BLOCK
+        return prompt
+
+    def _tool_syntax_block(self) -> str:
+        """How the model signals a tool call. Overridden by MarkdownProtocol."""
+        return """
 
 To run Python, emit exactly:
 
@@ -365,11 +530,54 @@ x + 1
 </result>
 
 Continue reasoning after the result arrives."""
-        )
 
     def few_shot_messages(self, task_type: str) -> list[dict]:
         if not self.few_shot:
             return []
+        if self.code_no_tool and task_type == "code":
+            # No demos: there is no tool trajectory to demonstrate, and the
+            # measured no-tool-prompt result was taken without them.
+            return []
+        if task_type == "math" and self.adaptive:
+            # Two demos that DISAGREE with each other on purpose: one answers
+            # directly, one calls the tool. The standard math demos both call it,
+            # which is precisely why they teach unconditional use -- and why the
+            # rule text alone would not survive contact with them (LEARNING.md L4:
+            # prose rules lose to a strong prior, a worked trajectory competes).
+            #
+            # The direct demo is deliberately the FIRST one. It is the one that has
+            # to overcome the model's habit; putting it second would let the
+            # tool-calling example set the pattern.
+            return [
+                {
+                    "role": "user",
+                    "content": "Tom has 4 boxes with 6 apples in each. "
+                    "How many apples does he have?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "4 boxes of 6 is 24 -- simple enough to do directly, "
+                    "so no tool needed. The answer is \\boxed{24}.",
+                },
+                {
+                    "role": "user",
+                    "content": "A loan of $2400 is repaid in 7 equal monthly "
+                    "instalments plus a final payment of $185.50. If each "
+                    "instalment is $316.35, how much was overpaid?",
+                },
+                {
+                    "role": "assistant",
+                    "content": "Several decimal multiplications -- error-prone to do "
+                    "in my head, so I will compute it.\n"
+                    "<python>\n"
+                    "paid = 7 * 316.35 + 185.50\n"
+                    "print(paid, paid - 2400)\n"
+                    "</python>\n"
+                    "<result>\n2399.95 -0.05000000000018190\n</result>\n"
+                    "The total paid is $2399.95, which is $0.05 short rather than "
+                    "over. The answer is \\boxed{0}.",
+                },
+            ]
         if task_type == "math":
             return [
                 {
@@ -412,7 +620,15 @@ Continue reasoning after the result arrives."""
                     "<result>\n"
                     "15.0\n"
                     "</result>\n"
-                    "That is 15 cups, so the answer is " + self._wrap("15") + ".",
+                    "That is 15 cups, so the answer is " + self._wrap("15") + "."
+                    # Transition marker between the demonstrations and the real
+                    # problem. The demos and the question arrive as consecutive
+                    # chat turns with nothing separating them, and a 1.5B model
+                    # can carry the demo's framing into its answer -- the
+                    # "Correct on both cases." echo in code rollouts is the same
+                    # failure. This draws the boundary explicitly.
+                    + "\n\nAbove is the instruction, the question you need to "
+                      "solve is: ",
                 },
             ]
         return [
@@ -441,7 +657,9 @@ Continue reasoning after the result arrives."""
                 "def second_largest(nums):\n"
                 "    u = sorted(set(nums), reverse=True)\n"
                 "    return u[1] if len(u) > 1 else None\n"
-                "</solution>",
+                "</solution>"
+                + "\n\nAbove is the instruction, the question you need to "
+                      "solve is: ",
             },
         ]
 
@@ -470,7 +688,8 @@ class JSONProtocol(ToolProtocol):
     name = "json"
 
     def __init__(self, max_calls: int = 3, few_shot: bool = True,
-                 reason_first: bool = False) -> None:
+                 reason_first: bool = False, repair: bool = False,
+                 adaptive: bool = False, code_no_tool: bool = False) -> None:
         self.max_calls = max_calls
 
     def system_prompt(self, task_type: str) -> str:
@@ -573,11 +792,13 @@ PROTOCOLS: dict[str, type[ToolProtocol]] = {
 
 
 def get_protocol(name: str, max_calls: int = 3, few_shot: bool = True,
-                 reason_first: bool = False) -> ToolProtocol:
+                 reason_first: bool = False, repair: bool = False,
+                 adaptive: bool = False, code_no_tool: bool = False) -> ToolProtocol:
     if name not in PROTOCOLS:
         raise ValueError(f"unknown protocol {name!r}; choose from {sorted(PROTOCOLS)}")
     try:
         return PROTOCOLS[name](max_calls=max_calls, few_shot=few_shot,
-                               reason_first=reason_first)
+                               reason_first=reason_first, repair=repair,
+                               adaptive=adaptive, code_no_tool=code_no_tool)
     except TypeError:
         return PROTOCOLS[name](max_calls=max_calls)
