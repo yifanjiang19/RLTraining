@@ -26,6 +26,7 @@ import dataclasses
 import json
 
 from rltool.sandbox.client import SandboxClient
+from rltool.tools.protocol import extract_imports
 
 VERDICT_MARKER = "__RLTOOL_VERDICT__"
 DEFAULT_TEST_TIMEOUT_S = 15.0
@@ -47,6 +48,69 @@ class CodeTask:
             raise ValueError(f"unknown test_kind {self.test_kind!r}")
         if self.test_kind == "check" and not self.entry_point:
             raise ValueError("check-style tests require an entry_point")
+
+
+def split_tests(task: "CodeTask", n_public: int = 1) -> tuple["CodeTask", "CodeTask"]:
+    """Split a task's tests into a public subset and a held-out remainder.
+
+    The public subset is shown to the model as execution feedback so it can repair
+    its solution; the remainder is what the reward is computed on and is never
+    shown. Without that separation the loop is self-defeating: assertion messages
+    contain the test case and its expected value, so feeding back failures from the
+    grading tests is showing the grading key, and the policy learns to special-case
+    it rather than to write the function.
+
+    The split is deterministic (first n_public), not random, so a problem always
+    presents the same public test -- otherwise the reward would depend on which
+    tests happened to be hidden on a given rollout.
+
+    Returns (public, heldout). If a task has too few tests to split, the public
+    half is empty and the whole set stays held out: no feedback, but the reward
+    remains sound.
+    """
+    import copy
+    import re
+
+    public = copy.deepcopy(task)
+    heldout = copy.deepcopy(task)
+
+    if task.test_kind == "asserts":
+        stmts = task.test_payload if isinstance(task.test_payload, list) else []
+        if len(stmts) <= n_public:
+            public.test_payload, heldout.test_payload = [], stmts
+        else:
+            public.test_payload = stmts[:n_public]
+            heldout.test_payload = stmts[n_public:]
+
+    elif task.test_kind == "pytest":
+        # Split on `def test_*` boundaries, keeping any shared preamble (imports,
+        # fixtures) in both halves so each runs standalone.
+        text = str(task.test_payload)
+        parts = re.split(r"(?m)^(?=def test_)", text)
+        header = parts[0] if parts and not parts[0].startswith("def test_") else ""
+        fns = [p for p in parts if p.startswith("def test_")]
+        if len(fns) <= n_public:
+            public.test_payload, heldout.test_payload = "", text
+        else:
+            public.test_payload = header + "".join(fns[:n_public])
+            heldout.test_payload = header + "".join(fns[n_public:])
+
+    elif task.test_kind == "check":
+        # A single check(candidate) body of asserts; split the assert lines.
+        text = str(task.test_payload)
+        lines = text.splitlines()
+        idx = [i for i, l in enumerate(lines) if re.match(r"\s*assert ", l)]
+        if len(idx) <= n_public:
+            public.test_payload, heldout.test_payload = "", text
+        else:
+            keep = set(idx[:n_public])
+            drop = set(idx[n_public:])
+            public.test_payload = "\n".join(
+                l for i, l in enumerate(lines) if i not in drop)
+            heldout.test_payload = "\n".join(
+                l for i, l in enumerate(lines) if i not in keep)
+
+    return public, heldout
 
 
 @dataclasses.dataclass
@@ -162,8 +226,11 @@ except BaseException as exc:
 
 
 def build_harness(task: CodeTask, model_code: str) -> str:
+    # Same restoration as tool execution: a <solution> carrying `List[float]` in
+    # its signature without the import fails here for the identical reason.
+    # Derived from the task's own prompt, so MBPP (no imports) gets nothing.
     return _HARNESS.format(
-        model_code=model_code,
+        model_code=extract_imports(task.prompt) + model_code,
         test_kind=task.test_kind,
         test_payload=task.test_payload,
         entry_point=task.entry_point,
@@ -208,6 +275,25 @@ async def grade_code(
         detail = (result.stderr or result.stdout or "no output")[-200:]
         return CodeVerdict(0, 0, "harness_error", detail)
     return verdict
+
+
+async def run_public_tests(
+    sandbox: SandboxClient,
+    task: CodeTask,
+    model_code: str | None,
+    timeout_s: float = DEFAULT_TEST_TIMEOUT_S,
+) -> CodeVerdict:
+    """Run only the public subset, for feedback during a rollout.
+
+    Separate entry point from grade_code so the two can never be confused at a
+    call site: this one's output is shown to the model, that one's is not.
+    """
+    public, _ = split_tests(task)
+    empty = (not public.test_payload) or (
+        isinstance(public.test_payload, list) and not public.test_payload)
+    if empty:
+        return CodeVerdict(0, 0, "no_public_tests", "")
+    return await grade_code(sandbox, public, model_code, timeout_s)
 
 
 async def grade_code_batch(
