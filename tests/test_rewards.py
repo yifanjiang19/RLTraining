@@ -283,3 +283,57 @@ class TestRewardHacking:
         )
         verdict = grade(sandbox, KODCODE_TASK, code)
         assert verdict.reward == 0.0
+
+
+class TestAssertionFeedbackIsInformative:
+    """A failing assert must tell the model WHAT failed, not just THAT it failed.
+
+    Tests are exec'd directly rather than under pytest, so there is no assertion
+    rewriting and a bare `assert x == y` raises AssertionError with an EMPTY
+    message. The model was previously told only "AssertionError:" -- no input, no
+    expected value, nothing to repair against.
+
+    That is not cosmetic. It reframes every repair measurement taken before this
+    fix: recovery was 1 of 244 on ck70 and 0 of 263 on MBPP, read at the time as
+    "the model cannot debug from a failing test". The only recoveries came from
+    crash cases, where the message was real -- consistent with the feedback, not
+    the model, being the limit.
+    """
+
+    def test_asserts_style_reports_statement_and_values(self, sandbox):
+        task = CodeTask("t", "p", "asserts", ['assert f(1) == 99'])
+        verdict = asyncio.run(grade_code(sandbox, task, "def f(x): return x"))
+        assert "assert f(1) == 99" in verdict.detail, verdict.detail
+        assert "got 1" in verdict.detail
+        assert "expected 99" in verdict.detail
+
+    def test_pytest_style_recovers_the_failing_line(self, sandbox):
+        """No statement text available here -- it comes from the traceback."""
+        task = CodeTask("t", "p", "pytest",
+                        "from solution import f\n\ndef test_a():\n    assert f(1) == 99\n")
+        verdict = asyncio.run(grade_code(sandbox, task, "def f(x): return x"))
+        assert "test_a" in verdict.detail
+        assert "assert f(1) == 99" in verdict.detail, verdict.detail
+
+    def test_real_exceptions_pass_through_untouched(self, sandbox):
+        task = CodeTask("t", "p", "asserts", ["assert f(1) == 1"])
+        verdict = asyncio.run(grade_code(sandbox, task, "def f(x): return missing"))
+        assert verdict.detail.startswith("NameError")
+        assert "missing" in verdict.detail
+
+    def test_assertion_with_an_explicit_message_is_not_overwritten(self, sandbox):
+        task = CodeTask("t", "p", "asserts", ['assert f(1) == 99, "custom msg"'])
+        verdict = asyncio.run(grade_code(sandbox, task, "def f(x): return x"))
+        assert "custom msg" in verdict.detail
+
+    def test_non_equality_assert_still_names_the_statement(self, sandbox):
+        """_operands only handles `==`; the statement must survive regardless."""
+        task = CodeTask("t", "p", "asserts", ["assert f(1) > 100"])
+        verdict = asyncio.run(grade_code(sandbox, task, "def f(x): return x"))
+        assert "assert f(1) > 100" in verdict.detail, verdict.detail
+
+    def test_reward_is_unchanged_by_richer_detail(self, sandbox):
+        """detail_for touches the MESSAGE only -- pass/fail must be identical."""
+        task = CodeTask("t", "p", "asserts", ["assert f(1) == 1"])
+        assert asyncio.run(grade_code(sandbox, task, "def f(x): return x")).reward == 1.0
+        assert asyncio.run(grade_code(sandbox, task, "def f(x): return 0")).reward == 0.0

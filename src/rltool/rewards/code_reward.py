@@ -31,6 +31,33 @@ from rltool.tools.protocol import extract_imports
 VERDICT_MARKER = "__RLTOOL_VERDICT__"
 DEFAULT_TEST_TIMEOUT_S = 15.0
 
+# Per-step salt for the public/held-out split. Training re-rolls this each step so
+# a problem does not present the same public test for the whole run; eval never
+# touches it, so evaluation stays deterministic and reproducible.
+#
+# It is module-level state, which is ugly, but the alternative is worse. The split
+# is computed at TWO call sites that must agree within a step:
+#
+#   tools/loop.py     -> run_public_tests   decides what the model is SHOWN
+#   train/grpo.py     -> split_tests        decides what the model is GRADED on
+#
+# If those disagree by even one test, the model is shown assert A and then graded
+# on a remainder that still contains A -- the exact leak the split exists to
+# prevent, and it would be invisible in every metric. Threading a step number
+# through the engine, the protocol and the reward closure would give four more
+# places for them to drift apart. One value, set once per step, cannot.
+_SPLIT_SALT = 0
+
+
+def set_split_salt(value: int) -> None:
+    """Set the per-step split salt. Called once per step by the rollout func."""
+    global _SPLIT_SALT
+    _SPLIT_SALT = int(value)
+
+
+def get_split_salt() -> int:
+    return _SPLIT_SALT
+
 
 @dataclasses.dataclass
 class CodeTask:
@@ -50,37 +77,78 @@ class CodeTask:
             raise ValueError("check-style tests require an entry_point")
 
 
-def split_tests(task: "CodeTask", n_public: int = 1) -> tuple["CodeTask", "CodeTask"]:
+def split_tests(task: "CodeTask", n_public: int = 1,
+                seed: int | None = None) -> tuple["CodeTask", "CodeTask"]:
     """Split a task's tests into a public subset and a held-out remainder.
 
     The public subset is shown to the model as execution feedback so it can repair
     its solution; the remainder is what the reward is computed on and is never
     shown. Without that separation the loop is self-defeating: assertion messages
-    contain the test case and its expected value, so feeding back failures from the
-    grading tests is showing the grading key, and the policy learns to special-case
-    it rather than to write the function.
+    now carry the failing statement and both operand values (see detail_for in
+    _HARNESS), so feeding back failures from the grading tests would be showing
+    the grading key, and the policy could special-case it rather than write the
+    function.
 
-    The split is deterministic (first n_public), not random, so a problem always
-    presents the same public test -- otherwise the reward would depend on which
-    tests happened to be hidden on a given rollout.
+    Note this became true only when detail_for was added. Before that, a bare
+    `assert x == y` produced an EMPTY AssertionError -- the split was guarding a
+    leak that did not exist, while the model received feedback with nothing in it.
+
+    Which tests are public is chosen pseudo-randomly from the task_id, NOT always
+    the first. Test #1 is systematically the easy case -- MBPP's first assert is
+    typically the simplest input -- so a fixed first-slice made the public subset
+    least informative by construction: 233 rollouts passed the public test and 31
+    of those still failed the graded set.
+
+    The choice is keyed on task_id and therefore STABLE for a given problem. It is
+    deliberately not random per call. GRPO's advantage is the spread within a group
+    of G rollouts on the same prompt; if each rollout drew a different public test
+    it would also get a different held-out remainder, so a rollout could score 0
+    for having drawn a harder remainder rather than for being worse, and that
+    variance would land directly in the baseline the algorithm subtracts. Stable
+    per problem, varied across problems, is what removes the easy-case bias without
+    buying that.
+
+    `seed` shifts the assignment for every task at once. It defaults to the
+    module-level salt, which TRAINING re-rolls every step (see set_split_salt), so
+    a problem does not present the same public test for the whole run. Evaluation
+    never sets the salt, so it stays at 0 and eval is deterministic.
+
+    Non-stationarity across steps is deliberate and is safe here: GRPO's baseline
+    is the mean within a group of G rollouts on one prompt in one step, so there
+    is no cross-step baseline for a changing split to corrupt. Within a step the
+    salt is constant, which is what keeps those G rewards comparable.
 
     Returns (public, heldout). If a task has too few tests to split, the public
     half is empty and the whole set stays held out: no feedback, but the reward
     remains sound.
     """
     import copy
+    import hashlib
     import re
 
     public = copy.deepcopy(task)
     heldout = copy.deepcopy(task)
+
+    def _public_indices(n: int) -> set[int]:
+        """Which of n tests are public. Keyed on task_id, so stable per problem.
+
+        hashlib rather than hash(): PYTHONHASHSEED randomises str hashing per
+        process, which would make the split differ between the training run and
+        any later re-grade of the same checkpoint.
+        """
+        salt = _SPLIT_SALT if seed is None else seed
+        digest = hashlib.sha256(f"{task.task_id}:{salt}".encode()).digest()
+        order = sorted(range(n), key=lambda i: digest[i % len(digest)] * n + i)
+        return set(order[:n_public])
 
     if task.test_kind == "asserts":
         stmts = task.test_payload if isinstance(task.test_payload, list) else []
         if len(stmts) <= n_public:
             public.test_payload, heldout.test_payload = [], stmts
         else:
-            public.test_payload = stmts[:n_public]
-            heldout.test_payload = stmts[n_public:]
+            keep = _public_indices(len(stmts))
+            public.test_payload = [s for i, s in enumerate(stmts) if i in keep]
+            heldout.test_payload = [s for i, s in enumerate(stmts) if i not in keep]
 
     elif task.test_kind == "pytest":
         # Split on `def test_*` boundaries, keeping any shared preamble (imports,
@@ -92,8 +160,11 @@ def split_tests(task: "CodeTask", n_public: int = 1) -> tuple["CodeTask", "CodeT
         if len(fns) <= n_public:
             public.test_payload, heldout.test_payload = "", text
         else:
-            public.test_payload = header + "".join(fns[:n_public])
-            heldout.test_payload = header + "".join(fns[n_public:])
+            keep = _public_indices(len(fns))
+            public.test_payload = header + "".join(
+                f for i, f in enumerate(fns) if i in keep)
+            heldout.test_payload = header + "".join(
+                f for i, f in enumerate(fns) if i not in keep)
 
     elif task.test_kind == "check":
         # A single check(candidate) body of asserts; split the assert lines.
@@ -103,8 +174,9 @@ def split_tests(task: "CodeTask", n_public: int = 1) -> tuple["CodeTask", "CodeT
         if len(idx) <= n_public:
             public.test_payload, heldout.test_payload = "", text
         else:
-            keep = set(idx[:n_public])
-            drop = set(idx[n_public:])
+            chosen = _public_indices(len(idx))
+            keep = {l for j, l in enumerate(idx) if j in chosen}
+            drop = {l for j, l in enumerate(idx) if j not in chosen}
             public.test_payload = "\n".join(
                 l for i, l in enumerate(lines) if i not in drop)
             heldout.test_payload = "\n".join(
@@ -130,7 +202,7 @@ class CodeVerdict:
 
 
 _HARNESS = '''
-import sys, json, types, io, contextlib, traceback
+import sys, json, types, io, contextlib, traceback, ast
 
 MODEL_CODE = {model_code!r}
 TEST_KIND = {test_kind!r}
@@ -148,6 +220,61 @@ def emit(**kw):
 
 def short(exc):
     return (type(exc).__name__ + ": " + str(exc))[:200]
+
+def _failing_line(exc, source):
+    """Source line where the assert fired, via the deepest traceback frame.
+
+    Tests are exec'd directly rather than run under pytest, so there is no
+    assertion rewriting and a bare `assert x == y` raises AssertionError with an
+    EMPTY message. Without this the model is told only "AssertionError:" -- no
+    input, no expected value, nothing to repair against.
+    """
+    try:
+        tb = exc.__traceback__
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        lines = source.splitlines()
+        n = tb.tb_lineno
+        if 0 < n <= len(lines):
+            return lines[n - 1].strip()
+    except BaseException:
+        pass
+    return ""
+
+def _operands(stmt, ns):
+    """`(got X, expected Y)` for a simple `assert a == b`.
+
+    Re-evaluates both sides in the test namespace. Best effort: anything with a
+    side effect, or that raises on the second call, yields no annotation rather
+    than a wrong one.
+    """
+    try:
+        node = ast.parse(stmt.strip()).body[0]
+        if not isinstance(node, ast.Assert):
+            return ""
+        test = node.test
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return ""
+        if not isinstance(test.ops[0], ast.Eq):
+            return ""
+        with contextlib.redirect_stdout(_sink), contextlib.redirect_stderr(_sink):
+            got = eval(compile(ast.Expression(test.left), "<l>", "eval"), ns)
+            want = eval(compile(ast.Expression(test.comparators[0]), "<r>", "eval"), ns)
+        return " (got " + repr(got)[:80] + ", expected " + repr(want)[:80] + ")"
+    except BaseException:
+        return ""
+
+def detail_for(exc, stmt=None, source=None, ns=None):
+    """Message the MODEL sees. Falls back to the source line for bare asserts."""
+    name = type(exc).__name__
+    msg = str(exc)
+    if name != "AssertionError" or msg:
+        return (name + ": " + msg)[:300]
+    line = stmt.strip() if stmt is not None else _failing_line(exc, source or "")
+    if not line:
+        return "AssertionError: (no detail available)"
+    extra = _operands(line, ns) if ns is not None else ""
+    return ("AssertionError: " + line + extra)[:300]
 
 _sink = io.StringIO()
 
@@ -178,7 +305,8 @@ try:
                     ns[name]()
                 passed += 1
             except BaseException as exc:
-                failures.append(name + " -> " + short(exc))
+                failures.append(name + " -> " + detail_for(
+                    exc, source=TEST_PAYLOAD, ns=ns))
         emit(status="ok", passed=passed, total=len(names), detail=" | ".join(failures[:3]))
 
     elif TEST_KIND == "asserts":
@@ -191,7 +319,7 @@ try:
                     exec(stmt, ns)
                 passed += 1
             except BaseException as exc:
-                failures.append(short(exc))
+                failures.append(detail_for(exc, stmt=stmt, ns=ns))
         emit(status="ok", passed=passed, total=len(stmts), detail=" | ".join(failures[:3]))
 
     elif TEST_KIND == "check":
@@ -212,7 +340,7 @@ try:
                 checker(candidate)
             _passed, _detail = 1, ""
         except BaseException as exc:
-            _passed, _detail = 0, short(exc)
+            _passed, _detail = 0, detail_for(exc, source=TEST_PAYLOAD, ns=ns)
         emit(status="ok", passed=_passed, total=1, detail=_detail)
     else:
         emit(status="harness_error", passed=0, total=0, detail="bad kind " + str(TEST_KIND))
