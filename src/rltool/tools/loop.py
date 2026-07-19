@@ -38,6 +38,7 @@ class Rollout:
     num_tool_calls: int
     finish_reason: str
     tool_errors: int = 0
+    num_repairs: int = 0
     # Sampling logprob per completion token, as reported by the generation
     # backend. Required by trainers that apply an importance-sampling correction
     # between the rollout engine and the training backend: if these are wrong the
@@ -131,7 +132,14 @@ class ToolRolloutEngine:
         max_completion_tokens: int = 2048,
         max_tokens_per_turn: int = 1024,
         tool_timeout_s: float = 5.0,
+        max_repair_turns: int = 0,
     ) -> None:
+        # Repair turns are separate from tool calls. After the model emits a
+        # <solution>, the PUBLIC test subset runs and its result is appended as
+        # <test_result>, giving the model a chance to revise. The graded tests
+        # never run here -- assertion text names inputs and expected values, so
+        # feeding back the graded set would be handing over the answer key.
+        self.max_repair_turns = max_repair_turns
         self.backend = backend
         self.tokenizer = tokenizer
         self.protocol = protocol
@@ -156,7 +164,21 @@ class ToolRolloutEngine:
         prompt_ids_batch: list[list[int]],
         temperature: float = 1.0,
         seed: int | None = None,
+        preambles: list[str] | None = None,
+        code_tasks: list | None = None,
     ) -> list[Rollout]:
+        """`preambles[i]` is prepended to every block rollout i executes.
+
+        Carries the import lines the task supplied but the model dropped when it
+        copied a signature into its tool call. Per-rollout rather than global
+        because it is derived from each problem's own prompt.
+        """
+        tasks = code_tasks or [None] * len(prompt_ids_batch)
+        pre = preambles or [""] * len(prompt_ids_batch)
+        if len(pre) != len(prompt_ids_batch):
+            raise ValueError(
+                f"preambles length {len(pre)} != batch size {len(prompt_ids_batch)}"
+            )
         n = len(prompt_ids_batch)
         rollouts = [
             Rollout(
@@ -171,7 +193,7 @@ class ToolRolloutEngine:
         ]
         active = list(range(n))
 
-        for _turn in range(self.max_tool_calls + 1):
+        for _turn in range(self.max_tool_calls + self.max_repair_turns + 1):
             if not active:
                 break
 
@@ -197,6 +219,7 @@ class ToolRolloutEngine:
 
             still_active: list[int] = []
             pending: list[tuple[int, str]] = []
+            repairs: list[tuple[int, str]] = []
 
             for idx, output in zip(active, outputs):
                 rollout = rollouts[idx]
@@ -215,16 +238,25 @@ class ToolRolloutEngine:
                     continue
 
                 code = self.protocol.parse_tool_call(output.text)
-                if code is None:
-                    rollout.finish_reason = output.finish_reason or "stop"
+                if code is not None:
+                    pending.append((idx, code))
                     continue
 
-                pending.append((idx, code))
+                # No tool call. If this is a coding problem with repair budget
+                # left and the model has committed a solution, run the public
+                # tests and give it the result to revise against.
+                task = tasks[idx]
+                if task is not None and rollout.num_repairs < self.max_repair_turns:
+                    solution = self.protocol.extract_answer(rollout.text, "code")
+                    if solution:
+                        repairs.append((idx, solution))
+                        continue
+                rollout.finish_reason = output.finish_reason or "stop"
 
             if pending:
                 results = _runner().run(
                     self.sandbox.execute_many(
-                        [code for _, code in pending],
+                        [pre[idx] + code for idx, code in pending],
                         timeout_s=self.tool_timeout_s,
                     )
                 )
@@ -243,6 +275,35 @@ class ToolRolloutEngine:
                     rollout.num_tool_calls += 1
                     if not result.ok:
                         rollout.tool_errors += 1
+                    still_active.append(idx)
+
+            if repairs:
+                from rltool.rewards.code_reward import run_public_tests
+
+                async def _public_all(items):
+                    import asyncio
+
+                    return await asyncio.gather(*(
+                        run_public_tests(self.sandbox, tasks[i], sol) for i, sol in items
+                    ))
+
+                verdicts = _runner().run(_public_all(repairs))
+                for (idx, _sol), verdict in zip(repairs, verdicts):
+                    rollout = rollouts[idx]
+                    if verdict.status == "no_public_tests":
+                        rollout.finish_reason = "stop"
+                        continue
+                    rendered = self.protocol.render_test_result(
+                        verdict.passed, verdict.total, verdict.detail
+                    )
+                    ids = self.tokenizer.encode(rendered, add_special_tokens=False)
+                    rollout.completion_ids.extend(ids)
+                    # Environment output, exactly like <result>: masked out of the
+                    # loss and given a placeholder logprob.
+                    rollout.completion_mask.extend([0] * len(ids))
+                    rollout.completion_logprobs.extend([0.0] * len(ids))
+                    rollout.text += rendered
+                    rollout.num_repairs += 1
                     still_active.append(idx)
 
             active = still_active

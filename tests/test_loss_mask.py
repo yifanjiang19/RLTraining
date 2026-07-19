@@ -299,3 +299,81 @@ def test_generated_tokens_carry_real_logprobs_tool_tokens_do_not():
 def test_rollout_rejects_misaligned_logprobs():
     with pytest.raises(ValueError, match="logprob length"):
         Rollout([1], [1, 2], [1, 1], "", 0, "stop", completion_logprobs=[0.1])
+
+
+# --------------------------------------------------------------------------
+# Repair turns. Public-test feedback is environment output, exactly like tool
+# output, and must be masked out of the loss for the same reason: it is an
+# observation, not an action the policy took.
+# --------------------------------------------------------------------------
+
+TEST_MARKER = "PUBLIC_TEST_FEEDBACK_MUST_NOT_BE_TRAINED_ON"
+
+
+class FakePublicTests:
+    """Stands in for run_public_tests, returning a distinctive failure."""
+
+    def __init__(self, passed=0, total=1):
+        self.passed, self.total = passed, total
+
+    async def __call__(self, sandbox, task, code, timeout_s=15.0):
+        from rltool.rewards.code_reward import CodeVerdict
+
+        return CodeVerdict(self.passed, self.total, "ok", TEST_MARKER)
+
+
+def test_repair_feedback_is_masked_out_of_the_loss(monkeypatch):
+    from rltool.rewards import code_reward
+    from rltool.tools.protocol import FencedProtocol
+
+    monkeypatch.setattr(code_reward, "run_public_tests", FakePublicTests())
+
+    engine = ToolRolloutEngine(
+        backend=ScriptedBackend([
+            ["<solution>\ndef f(x):\n    return 0\n</solution>"],
+            ["<solution>\ndef f(x):\n    return x\n</solution>"],
+        ]),
+        tokenizer=ByteTokenizer(),
+        protocol=FencedProtocol(),
+        sandbox=FakeSandbox([]),
+        max_tool_calls=3,
+        max_completion_tokens=100000,
+        max_repair_turns=1,
+    )
+    task = code_reward.CodeTask("t", "p", "asserts", ["assert f(1)==1", "assert f(2)==2"])
+    rollout = engine.generate([[1, 2, 3]], code_tasks=[task])[0]
+
+    trained, masked = split_by_mask(rollout, ByteTokenizer())
+    assert rollout.num_repairs == 1, "the repair turn did not fire"
+    assert TEST_MARKER not in trained, "public-test feedback leaked into the loss"
+    assert TEST_MARKER in masked, "feedback was not captured by the mask"
+    assert "def f(x):" in trained, "the model's own revision must be trained on"
+    assert len(rollout.completion_ids) == len(rollout.completion_mask)
+    assert len(rollout.completion_logprobs) == len(rollout.completion_ids)
+
+
+def test_repair_does_not_fire_without_budget(monkeypatch):
+    from rltool.rewards import code_reward
+    from rltool.tools.protocol import FencedProtocol
+
+    monkeypatch.setattr(code_reward, "run_public_tests", FakePublicTests())
+    engine = ToolRolloutEngine(
+        backend=ScriptedBackend([["<solution>\ndef f(x):\n    return 0\n</solution>"]]),
+        tokenizer=ByteTokenizer(),
+        protocol=FencedProtocol(),
+        sandbox=FakeSandbox([]),
+        max_completion_tokens=100000,
+        max_repair_turns=0,
+    )
+    task = code_reward.CodeTask("t", "p", "asserts", ["assert f(1)==1"])
+    rollout = engine.generate([[1, 2, 3]], code_tasks=[task])[0]
+    assert rollout.num_repairs == 0
+    assert TEST_MARKER not in rollout.text
+
+
+def test_math_rollouts_never_repair():
+    """code_tasks=None for math, so the repair branch is unreachable there."""
+    engine = build_engine(turns=[["done \\boxed{1}"]], sandbox_outputs=[], max_tool_calls=3)
+    engine.max_repair_turns = 1
+    rollout = engine.generate([[1, 2, 3]], code_tasks=[None])[0]
+    assert rollout.num_repairs == 0
