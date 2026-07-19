@@ -133,8 +133,72 @@ class TestRegistry:
         assert len(prompt) > 200
         assert "{max_calls}" not in prompt, "format placeholder left unsubstituted"
 
-    def test_math_prompt_mentions_boxed(self):
-        assert r"\boxed" in get_protocol("fenced").system_prompt("math")
+    def test_every_prompt_requests_the_same_wrapper(self):
+        r"""Parametrised over EVERY prompt-producing path, not just one.
+
+        The earlier version checked `get_protocol("fenced")` alone and missed that
+        no_tool_system_prompt(), answer_reminder() and the reason-first rules still
+        requested a different wrapper. The control arm asking for one wrapper while
+        the treatment arms ask for another confounds every tool-vs-no-tool
+        comparison, and the extractor's multi-wrapper tolerance would hide it
+        rather than failing loudly. See LEARNING.md L33.
+        """
+        from rltool.tools.protocol import answer_reminder, no_tool_system_prompt
+
+        prompts = {}
+        for task_type in ("math", "code"):
+            prompts[f"no_tool/{task_type}"] = no_tool_system_prompt(task_type)
+            prompts[f"reminder/{task_type}"] = answer_reminder(task_type)
+            for name in ("fenced", "json"):
+                for rf in (False, True):
+                    prompts[f"{name}/{task_type}/rf={rf}"] = get_protocol(
+                        name, reason_first=rf
+                    ).system_prompt(task_type)
+
+        math_prompts = {k: v for k, v in prompts.items() if "code" not in k}
+        assert all(r"\boxed" in v for v in math_prompts.values()), (
+            "every math prompt must request \\boxed{}: "
+            f"{[k for k, v in math_prompts.items() if chr(92) + 'boxed' not in v]}"
+        )
+        offenders = [k for k, v in prompts.items() if "<answer>" in v]
+        assert not offenders, f"these prompts still request <answer>: {offenders}"
+
+    def test_math_demonstrations_use_boxed(self):
+        for rf in (False, True):
+            demos = get_protocol("fenced", reason_first=rf).few_shot_messages("math")
+            joined = " ".join(m["content"] for m in demos)
+            assert r"\boxed" in joined
+            assert "<answer>" not in joined
+
+    def test_extraction_accepts_every_wrapper_and_falls_back(self):
+        r"""Strict accepts \boxed and <answer>; lenient adds prose salvage.
+
+        <answer> is accepted although no prompt requests it: it costs nothing --
+        neither wrapper appears by accident -- and keeps rollout dumps recorded
+        under the <answer> prompt gradeable without regenerating them.
+        """
+        from rltool.tools.protocol import extract_final_answer as extract
+
+        assert extract(r"so \boxed{6+9i}") == "6+9i"
+        assert extract("so <answer>6+9i</answer>") == "6+9i"
+
+        # prose answers are lenient-only
+        for text, expected in [
+            ("The answer is $6 + 9i$.", "6 + 9i"),
+            ("so the answer is p - q", "p - q"),
+            ("She makes $18 every day.", "18"),
+            ("The answer is 3 bolts.", "3"),
+        ]:
+            assert extract(text) is None, f"strict must reject prose: {text!r}"
+            assert extract(text, lenient=True) == expected
+
+    def test_lenient_code_falls_back_to_executed_block(self):
+        from rltool.tools.protocol import extract_code_block
+
+        text = ("<python>\ndef f(x):\n    return x + 1\nprint(f(1))\n</python>\n"
+                "<result>\n2\n</result>\nCorrect on both cases.")
+        assert extract_code_block(text) is None
+        assert "def f(x):" in extract_code_block(text, lenient=True)
 
     def test_code_prompt_mentions_solution_tags(self):
         assert "<solution>" in get_protocol("fenced").system_prompt("code")
