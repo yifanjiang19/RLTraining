@@ -84,6 +84,34 @@ unsupported: repeating a prompt inside one run puts it in two different groups.
 Rebuilding overwrites `data/train.parquet` in place and `data/` is gitignored, so
 **copy the existing file first** if you want to keep it.
 
+### The baseline mix
+
+An earlier, larger set — 19,129 rows, the one behind this project's best GSM8K
+and MATH-500 checkpoints:
+
+```bash
+bash scripts/01_prepare_data.sh --kodcode-band 0.15 0.95
+```
+
+| source | rows | share |
+|---|---|---|
+| gsm8k | 7,471 | 39.1% |
+| math | 5,660 | 29.6% |
+| kodcode | 5,661 | 29.6% |
+| mbpp | 337 | 1.8% |
+
+No `--source-ratios`: this is whatever the loaders and prefilters produce. The
+flag that matters is `--kodcode-band 0.15 0.95`, since the default is now
+`0.999 1.0` — pass-rate 1.0 keeps 3,764 KodCode problems the base model solves
+65% of the time, the wider band keeps 5,661 it solves 48% of. GRPO's advantage is
+the spread within a group, maximised near a 50% pass rate, so the wider band
+gives a slightly stronger gradient at the cost of harder problems.
+
+**The parquet is not the effective mix.** The configs that trained on it also set
+`code_fraction: 0.5`, which downsamples math again at load time, so training saw
+~11,996 rows (5,998 code + 5,998 math) and MBPP's effective share was 2.8% rather
+than 1.8%. `run_config.json` inside a run directory records what was really used.
+
 ## 3. Training
 
 ```bash
@@ -98,6 +126,12 @@ bash scripts/03_train_grpo.sh \
   --config configs/grpo_1.5b_bigbatch.yaml \
   --resume-from results/grpo_<run_id>/checkpoint-70
 ```
+
+Checkpoints in this project were often produced by chaining resumes rather than
+one continuous run — the strongest one, at step 70, is 60 steps of a first run
+plus 10 of a second started from its checkpoint-60. `run_config.json` in each run
+directory records `resume_from`, so a checkpoint's full lineage is recoverable by
+following that field back.
 
 | config | what it changes |
 |---|---|
