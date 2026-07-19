@@ -55,20 +55,49 @@ and `data/eval/*.parquet`; composition and drop counts go to `data/stats.json`.
 bash scripts/01_prepare_data.sh
 ```
 
-Options that matter:
+### Which dataset
+
+`bash scripts/01_prepare_data.sh` with no flags does **not** reproduce the set
+behind this project's best checkpoints. The KodCode difficulty band now defaults
+to pass-rate 1.0 (3,764 problems); the earlier runs used the 0.15-0.95 band
+(5,661). To rebuild that baseline dataset -- 19,129 rows, no DeepScaleR, the one
+checkpoint-70 trained on:
 
 ```bash
-# exact source mix; downsamples to hit the ratios, capped by the scarcest source
-bash scripts/01_prepare_data.sh \
-  --source-ratios "gsm8k=0.25,math=0.35,kodcode=0.25,mbpp=0.05,deepscaler=0.10"
-
-# KodCode band on gpt_pass_percentage (default 0.999 1.0 keeps only pass-rate 1.0)
 bash scripts/01_prepare_data.sh --kodcode-band 0.15 0.95
-
-# substitute a pre-screened source for its loader
-bash scripts/01_prepare_data.sh \
-  --source-parquet deepscaler=data/solvable_deepscaler.parquet
 ```
+
+| rows | gsm8k | math | kodcode | mbpp | used by |
+|---|---|---|---|---|---|
+| 19,129 | 7,471 | 5,660 | 5,661 | 337 | ck70 — best GSM8K / MATH-500 so far |
+
+Note the config that trained it also sets `code_fraction: 0.5`, which downsamples
+math again at load time, so training actually saw ~11,996 rows (5,998 code +
+5,998 math) and MBPP's effective share was 2.8%. The parquet is not the effective
+mix; check `run_config.json` in a run directory for what was really used.
+
+Other datasets built during the project, and the command for each:
+
+```bash
+# filtered DeepScaleR, 6,740 rows at an exact mix
+bash scripts/01_prepare_data.sh \
+  --source-parquet deepscaler=data/solvable_deepscaler.parquet \
+  --source-ratios "deepscaler=0.10,gsm8k=0.25,math=0.35,kodcode=0.25,mbpp=0.05"
+
+# MBPP at 4x its ck70 share, 4,779 rows, no DeepScaleR
+bash scripts/01_prepare_data.sh \
+  --source-ratios "gsm8k=0.3695,math=0.2800,kodcode=0.2800,mbpp=0.0705"
+```
+
+Both write to `data/train.parquet`, so **back up the current one before
+regenerating** — `data/` is gitignored and a rebuild overwrites in place.
+`data/stats.json` records the ratios and drop counts that produced whatever is
+there now.
+
+`--source-ratios` downsamples each source to hit the mix exactly, with the total
+capped by the scarcest source relative to its share — MBPP, at 337 usable rows,
+is almost always the binding constraint. Upsampling is deliberately unsupported:
+repeating a prompt inside one run puts it in two different groups.
 
 To screen a source down to problems the base model can already sometimes solve —
 GRPO gets no gradient from a group where every rollout fails:
