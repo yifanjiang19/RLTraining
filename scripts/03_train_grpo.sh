@@ -13,6 +13,14 @@ source "${ROOT}/env/activate.sh"
 source "${ROOT}/scripts/_gpu_guard.sh"; clear_stale_gpu
 bash "${ROOT}/scripts/run_sandbox.sh"
 
+# Run 20260719_031952Z OOM'd at step 64/150 with 16.11 GiB "reserved but
+# unallocated" -- 12% of the GPU lost to allocator fragmentation, more than the
+# 15.35 GiB allocation that actually failed. Expandable segments let the caching
+# allocator grow a segment instead of stranding it at its original size, which is
+# what fragments under the varying sequence lengths a tool-use rollout produces.
+# The CUDA OOM message itself recommends this.
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
 RUN_ID="$(date -u +%Y%m%d_%H%M%SZ)"
 mkdir -p "${ROOT}/results/logs"
 LOG="${ROOT}/results/logs/train_${RUN_ID}.log"

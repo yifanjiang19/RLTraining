@@ -33,6 +33,32 @@ sudo "${PREFIX}/venv/bin/pip" -q install fastapi "uvicorn[standard]" pydantic
 # ModuleNotFoundError and is scored as a failure.
 sudo "${PREFIX}/venv/bin/pip" -q install sympy numpy
 
+# Packages the TRAINING TASKS' OWN TESTS import. Same class of bug as sympy/numpy
+# above (LEARNING.md L25) but from the data side rather than the prompt side: if a
+# task's tests `import pandas` and the sandbox lacks it, every rollout on that task
+# dies with ModuleNotFoundError before a single assertion runs. All G rollouts
+# score 0, the group has no reward spread, and GRPO gets nothing -- a guaranteed
+# dead group, invisible in the metrics.
+#
+# Measured over data/train.parquet: 392 of 5998 code tasks (6.5%) import a module
+# this venv did not have.
+#
+#   pytest      321 tasks   KodCode tests use pytest.raises(...) for error cases.
+#                           The harness still execs tests directly rather than
+#                           running pytest -- this only makes the IMPORT resolve.
+#   pandas       53
+#   matplotlib   19         Agg backend forced below; there is no display, and
+#                           ProtectSystem=strict blocks writes anyway.
+#   sklearn      12
+#   seaborn      10
+#   PIL           5
+#
+# torch (22 tasks) is deliberately NOT installed: ~2.5GB for 0.4% of tasks, and
+# the trainer-side deps are kept out of this venv on purpose (see the staging
+# comment below).
+sudo "${PREFIX}/venv/bin/pip" -q install pytest pandas matplotlib scikit-learn seaborn pillow
+sudo "${PREFIX}/venv/bin/python" -c "import matplotlib; matplotlib.use('Agg')"
+
 echo "==> staging sandbox package (sandbox subpackage only)"
 sudo rm -rf "${PREFIX}/rltool"
 sudo mkdir -p "${PREFIX}/rltool/sandbox"
