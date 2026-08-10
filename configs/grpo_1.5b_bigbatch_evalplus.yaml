@@ -128,7 +128,7 @@ loss_type: dapo             # token-level normalization
 learning_rate: 1.0e-6
 per_device_train_batch_size: 4
 gradient_accumulation_steps: 64
-max_steps: 150
+max_steps: 500
 warmup_steps: 5
 max_grad_norm: 1.0
 gradient_checkpointing: true
@@ -139,6 +139,6 @@ vllm_gpu_fraction: 0.30
 
 # --- logging -----------------------------------------------------------------
 logging_steps: 1
-save_steps: 10
-save_total_limit: 20
+save_steps: 20
+save_total_limit: 5000
 report_to: none

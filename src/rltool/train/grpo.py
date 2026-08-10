@@ -270,6 +270,20 @@ def main() -> None:
     sandbox = SandboxClient(uds=config.get("sandbox_uds", "/run/rltool/exec.sock"))
     runner = _AsyncRunner()
 
+    # Pass@k reward reweighting (optional; off unless `pass_at_k` is set). A
+    # positive per-prompt scalar on the reward -- up-weighting hard prompts,
+    # down-weighting easy ones -- that turns the pass@1 objective into pass@k.
+    # It has an effect ONLY without per-group std normalisation, so it forces
+    # scale_rewards="none" (see rltool.train.reweight). Enforced here so the run
+    # never silently trains a no-op.
+    pass_at_k = int(config.get("pass_at_k", 0) or 0)
+    scale_rewards = config.get("scale_rewards", "none" if pass_at_k else "group")
+    if pass_at_k and scale_rewards != "none":
+        raise SystemExit(
+            "pass_at_k requires scale_rewards: none -- with std normalisation the "
+            "per-prompt factor cancels and the reweight is a silent no-op."
+        )
+
     training_args = GRPOConfig(
         output_dir=output_dir,
         seed=seed,
@@ -278,6 +292,7 @@ def main() -> None:
         beta=float(config.get("beta", 0.0)),
         temperature=float(config.get("temperature", 1.0)),
         loss_type=config.get("loss_type", "dapo"),
+        scale_rewards=scale_rewards,
         # --- optimisation ---
         learning_rate=float(config.get("learning_rate", 1e-6)),
         per_device_train_batch_size=int(config.get("per_device_train_batch_size", 8)),
@@ -317,18 +332,26 @@ def main() -> None:
         show_first_test=show_first_test,
     )
 
-    trainer = GRPOTrainer(
+    trainer_kwargs = dict(
         model=model_name,
         reward_funcs=build_reward_funcs(examples_by_prompt, protocol, sandbox, runner),
         args=training_args,
         train_dataset=dataset,
         rollout_func=rollout_func,
     )
+    if pass_at_k:
+        # Lazy import: keeps the extra TRL-coupled module off the default path.
+        from rltool.train.passatk_trainer import PassAtKGRPOTrainer
+
+        trainer = PassAtKGRPOTrainer(pass_at_k_max=pass_at_k, **trainer_kwargs)
+    else:
+        trainer = GRPOTrainer(**trainer_kwargs)
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     # run_id ties this checkpoint to results/logs/train_<run_id>.log.
     record = dict(config, run_id=run_id,
-                  started_at=datetime.now(timezone.utc).isoformat())
+                  started_at=datetime.now(timezone.utc).isoformat(),
+                  pass_at_k=pass_at_k, scale_rewards=scale_rewards)
     # Resolved prompt settings, including defaults the config did not name, so a
     # checkpoint can always be traced to the exact prompt that trained it.
     record["prompt"] = {
@@ -349,6 +372,8 @@ def main() -> None:
 
     print(f"==> run {run_id}: {training_args.max_steps} steps, "
           f"G={training_args.num_generations}, seed={seed}")
+    if pass_at_k:
+        print(f"    pass@k reweighting ON (k={pass_at_k}, scale_rewards=none)")
     # resume_from_checkpoint restores the optimizer moments, the LR schedule
     # position and the RNG state, not only the weights. Loading the checkpoint as
     # `model:` instead would silently restart AdamW from zero and re-run warmup,
