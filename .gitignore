@@ -5,6 +5,11 @@
 /data/
 /results/
 __pycache__/
+.venv-harbor/
 *.pyc
 .pytest_cache/
 .claude/
+
+# Vendored upstream clone (scaleapi/SWE-bench_Pro-os, ~87 MB, has its own .git).
+# Re-created by the clone in README section 5.2, not tracked here.
+vendor/

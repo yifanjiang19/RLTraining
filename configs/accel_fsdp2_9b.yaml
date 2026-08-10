@@ -1,0 +1,22 @@
+# FSDP2 for full-parameter Qwen3.5-9B on 4x H100.
+# bf16 COMPUTE with fp32 MASTER: the module holds fp32 params (so AdamW, which
+# allocates state in the parameter dtype, gets fp32 exp_avg/exp_avg_sq and a true
+# master weight) while mixed_precision_policy casts to bf16 for the forward.
+# Measured in P0: 16 B/param = 140.2 GiB = 35.1 GiB/GPU on 4, 64k ctx at 70.7 GiB.
+compute_environment: LOCAL_MACHINE
+distributed_type: FSDP
+mixed_precision: 'no'          # FSDP2 policy below owns the casting, not accelerate
+use_cpu: false
+num_machines: 1
+num_processes: 4
+rdzv_backend: static
+same_network: true
+fsdp_config:
+  fsdp_version: 2
+  fsdp_reshard_after_forward: true
+  fsdp_offload_params: false
+  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  fsdp_transformer_layer_cls_to_wrap: Qwen3_5DecoderLayer
+  fsdp_state_dict_type: FULL_STATE_DICT
+  fsdp_cpu_ram_efficient_loading: true
+  fsdp_activation_checkpointing: true

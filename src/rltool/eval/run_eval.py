@@ -106,6 +106,13 @@ def main() -> None:
                         help="cap examples per benchmark (smoke tests only)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--samples", type=int, default=1,
+                        help="pass@k: draw N samples per problem and report the "
+                             "fraction of problems solved by AT LEAST ONE of them. "
+                             "N=1 keeps greedy pass@1. For N>1 the seed is forced "
+                             "to None (a fixed seed decodes identical prompts "
+                             "identically, collapsing pass@k to pass@1) and, if "
+                             "--temperature is 0, it is raised to 0.8 for diversity.")
     parser.add_argument("--max-tool-calls", type=int, default=3)
     parser.add_argument("--max-completion-tokens", type=int, default=2048)
     parser.add_argument("--max-model-len", type=int, default=4096)
@@ -194,40 +201,38 @@ def main() -> None:
         if args.limit:
             examples = examples[: args.limit]
 
+        # pass@k: replicate each problem k times and draw independent samples.
+        # A fixed seed would decode identical prompts identically (see VLLMBackend),
+        # so k>1 forces seed=None and a non-zero temperature.
+        k = max(1, args.samples)
+        if k > 1:
+            eval_examples = [e for e in examples for _ in range(k)]
+            eval_seed = None
+            eval_temp = args.temperature if args.temperature > 0 else 0.8
+        else:
+            eval_examples, eval_seed, eval_temp = examples, args.seed, args.temperature
+
         results["benchmarks"][name] = {}
         for use_tool in arms:
             arm = "tool" if use_tool else "no_tool"
             started = time.time()
             summary = harness.evaluate(
-                name, examples, use_tool=use_tool,
-                temperature=args.temperature, seed=args.seed,
+                name, eval_examples, use_tool=use_tool,
+                temperature=eval_temp, seed=eval_seed,
             )
             elapsed = time.time() - started
-            ci = wilson_ci(summary.correct, summary.n)
-            print(
-                f"    {name:10s} {arm:8s} strict={summary.accuracy:.1%} "
-                f"lenient={summary.lenient_accuracy:.1%}  "
-                f"answered={summary.answer_rate:.1%}  "
-                f"tools={summary.mean_tool_calls:.2f}  "
-                f"len={summary.mean_completion_tokens:.0f}  "
-                f"({elapsed:.0f}s)"
-            )
-            if args.dump_rollouts and summary.texts:
-                _dump(args.dump_rollouts, name, arm, args, examples, summary)
 
-            results["benchmarks"][name][arm] = {
+            entry = {
                 "n": summary.n,
                 "correct": summary.correct,
                 "accuracy": summary.accuracy,
                 "lenient_accuracy": summary.lenient_accuracy,
                 "lenient_correct": summary.lenient_correct,
                 "lenient_answer_rate": summary.lenient_answer_rate,
-                "ci": [ci.low, ci.high],
                 "answer_rate": summary.answer_rate,
                 "mean_tool_calls": summary.mean_tool_calls,
                 "mean_completion_tokens": summary.mean_completion_tokens,
                 "elapsed_s": elapsed,
-                "mde_unpaired": minimum_detectable_effect(summary.n),
                 # Per-task outcomes are what make the paired comparison possible
                 # later; without them only unpaired tests are available.
                 "records": [dataclasses.asdict(r) for r in summary.records],
@@ -235,6 +240,51 @@ def main() -> None:
                     dataclasses.asdict(r) for r in (summary.lenient_records or [])
                 ],
             }
+
+            if k > 1:
+                # pass@k = fraction of problems with >=1 correct sample; the flat
+                # `accuracy` above is mean pass@1 over all k*n samples. Group by
+                # task_id (each problem contributed k records).
+                by_task: dict[str, list[bool]] = {}
+                tool_used = 0
+                for r in summary.records:
+                    by_task.setdefault(r.task_id, []).append(r.correct)
+                    tool_used += 1 if r.num_tool_calls >= 1 else 0
+                n_tasks = len(by_task)
+                pass_k_correct = sum(1 for v in by_task.values() if any(v))
+                pass_k = pass_k_correct / max(n_tasks, 1)
+                ci = wilson_ci(pass_k_correct, n_tasks)
+                entry.update({
+                    "k": k, "n_tasks": n_tasks,
+                    "pass_at_k": pass_k,
+                    "pass_at_k_ci": [ci.low, ci.high],
+                    "mean_pass_at_1": summary.accuracy,
+                    "sample_tool_use_ratio": tool_used / max(summary.n, 1),
+                    "mde_unpaired": minimum_detectable_effect(n_tasks),
+                })
+                print(
+                    f"    {name:10s} {arm:8s} pass@{k}={pass_k:.1%} "
+                    f"({pass_k_correct}/{n_tasks})  "
+                    f"mean_pass@1={summary.accuracy:.1%}  "
+                    f"tool%={entry['sample_tool_use_ratio']:.1%}  "
+                    f"temp={eval_temp}  ({elapsed:.0f}s)"
+                )
+            else:
+                ci = wilson_ci(summary.correct, summary.n)
+                entry["ci"] = [ci.low, ci.high]
+                entry["mde_unpaired"] = minimum_detectable_effect(summary.n)
+                print(
+                    f"    {name:10s} {arm:8s} strict={summary.accuracy:.1%} "
+                    f"lenient={summary.lenient_accuracy:.1%}  "
+                    f"answered={summary.answer_rate:.1%}  "
+                    f"tools={summary.mean_tool_calls:.2f}  "
+                    f"len={summary.mean_completion_tokens:.0f}  "
+                    f"({elapsed:.0f}s)"
+                )
+            if args.dump_rollouts and summary.texts:
+                _dump(args.dump_rollouts, name, arm, args, eval_examples, summary)
+
+            results["benchmarks"][name][arm] = entry
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(results, indent=2))
