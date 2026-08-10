@@ -86,6 +86,19 @@ def _clean_env(workdir: str) -> dict[str, str]:
         "PYTHONUNBUFFERED": "1",
         # Keep model code from importing anything outside the stdlib + installed env.
         "PYTHONNOUSERSITE": "1",
+        # Pin every BLAS/OpenMP backend to one thread. OpenBLAS otherwise sizes its
+        # thread pool to the CPU count (224 on this host) and reserves one memory
+        # buffer per thread; those reservations overflow RLIMIT_AS and numpy dies at
+        # import with "OpenBLAS error: Memory allocation still failed after 10
+        # retries" -- an L25-class silent failure that zeros the reward of every
+        # task touching numpy/pandas/sklearn. Single-threaded is also correct under
+        # the service's concurrency: N concurrent execs each spawning a full
+        # core-count pool would oversubscribe the host by orders of magnitude.
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
     }
 
 

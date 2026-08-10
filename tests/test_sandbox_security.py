@@ -54,6 +54,23 @@ def test_stdlib_math_available(client):
     assert result.stdout.strip() == "3628800"
 
 
+def test_numpy_blas_runs(client):
+    """A BLAS-backed numpy op must succeed under the per-exec RLIMIT_AS.
+
+    Regression for the L25 class: OpenBLAS sizes its thread pool to the host CPU
+    count and reserves a buffer per thread, which overflows RLIMIT_AS on a
+    many-core box -- numpy then dies at *import*/first-op with "OpenBLAS error:
+    Memory allocation still failed after 10 retries", silently zeroing the reward
+    of every task that touches numpy/pandas/sklearn. runner._clean_env pins the
+    BLAS/OMP thread count to 1 to prevent it. This asserts the sandbox is useful,
+    not only safe -- exactly the check that was missing when it first bit.
+    """
+    result = run(client, "import numpy as np; print(int((np.ones((64, 64)) @ np.ones((64, 64))).sum()))")
+    assert result.ok, f"numpy failed in sandbox: {result.stderr!r}"
+    assert "OpenBLAS error" not in result.stderr
+    assert result.stdout.strip() == "262144"
+
+
 def test_stdin_is_delivered(client):
     result = run(client, "import sys; print(sys.stdin.read().strip()[::-1])", stdin="abcdef")
     assert result.ok
