@@ -1,4 +1,9 @@
-# Making Muse-Glimmer-30B produce correct results
+# Making Muse-Glimmer-30B emit valid actions
+
+**Scope.** This documents getting the model to produce well-formed tool calls
+against our harness. It is NOT a benchmark result: at time of writing there is
+no completed SWE-bench Pro score for Muse-Glimmer (see "Still open" at the end).
+"Correct" here means a parsed, executable action -- nothing about task success.
 
 `meta-models/Muse-Glimmer-30B` needed four fixes before it produced a single
 valid action. Every one of them was silent — the harness reported plausible
@@ -141,7 +146,7 @@ parsed: ('cmd', 'ls -la /app')
 ```
 
 Reasoning → route → well-formed call → parsed. This is the fix that made the
-model work.
+model *act*; whether it then solves anything is unmeasured.
 
 ---
 
@@ -203,3 +208,21 @@ diagnosis, and it took thirty seconds to look at.
 Corollary for adding any future model: **check its chat template before running
 anything.** If it declares a tool channel, use it. Forcing a model into another
 model's prose format produces output that parses perfectly and means nothing.
+
+---
+
+## Still open
+
+No SWE-bench Pro score exists for this model yet. The protocol works, but the
+run dies during the episode loop with **no traceback, no OOM message, and the
+GPUs fully released** -- the signature of a SIGKILL. The host is the suspect:
+2014 GB total with ~45 GB free and ~700 GB of swap in use across tenants, while
+our own cgroup sits at ~339 GiB. A minimal generation test with the same model
+and the same memory cap succeeds; it is the combination of the 30B model and
+concurrent podman containers that gets killed.
+
+So the remaining work is infrastructure, not protocol:
+  * run generation and containers with lower simultaneous residency, or
+  * wait for host pressure to drop, or
+  * accept that this box cannot host a 30B HF-backend agentic run alongside the
+    other tenants, and say so rather than reporting a degraded number.
